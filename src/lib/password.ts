@@ -27,7 +27,8 @@ export async function verifyPassword(
 ): Promise<boolean> {
   try {
     return await argon2.verify(hash, password);
-  } catch {
+  } catch (err) {
+    console.error("[Password] argon2.verify failed:", err);
     return false;
   }
 }
