@@ -29,7 +29,7 @@ function formatStorageErrorMessage(rawMessage?: string): string {
     /unregistered api key/i.test(msg) ||
     /invalid jwt/i.test(msg)
   ) {
-    return `Supabase Storage authentication failed (${msg}). Please update SUPABASE_SERVICE_ROLE_KEY in .env with an active Legacy service_role JWT key (eyJ...) or valid Secret key from Supabase Dashboard -> Project Settings -> API Keys, then restart the server.`;
+    return `Supabase Storage authentication failed (${msg}). Supabase Storage requires a 3-part Legacy service_role JWT key (starting with "eyJ...")—new "sb_secret_..." keys are rejected by the Storage API with "Invalid Compact JWS". Copy the Legacy service_role JWT from Supabase Dashboard -> Project Settings -> API Keys -> Legacy anon, service_role API keys, update SUPABASE_SERVICE_ROLE_KEY in .env (and your hosting environment variables), and restart/redeploy.`;
   }
   return msg;
 }
@@ -180,7 +180,7 @@ export async function uploadSupplierInvoiceAttachment({
         originalFileName: cleanOriginalName,
         fileSize: formattedSize,
         mimeType: contentType,
-        error: uploadError.message,
+        error: formatStorageErrorMessage(uploadError.message),
       };
     }
 
@@ -279,7 +279,7 @@ export async function uploadPurchaseOrderAttachment({
         originalFileName: cleanOriginalName,
         fileSize: formattedSize,
         mimeType: contentType,
-        error: uploadError.message,
+        error: formatStorageErrorMessage(uploadError.message),
       };
     }
 
@@ -450,7 +450,7 @@ export async function uploadToSupabaseStorage({
         originalFileName: cleanOriginalName,
         fileSize: formattedSize,
         mimeType: contentType,
-        error: uploadError.message,
+        error: formatStorageErrorMessage(uploadError.message),
       };
     }
 
@@ -549,7 +549,7 @@ export async function uploadSupplierPaymentReceipt({
         originalFileName: cleanOriginalName,
         fileSize: formattedSize,
         mimeType: contentType,
-        error: uploadError.message,
+        error: formatStorageErrorMessage(uploadError.message),
       };
     }
 
@@ -640,7 +640,7 @@ export async function uploadJobAdditionalExpenseReceipt({
         originalFileName: cleanOriginalName,
         fileSize: formattedSize,
         mimeType: contentType,
-        error: uploadError.message,
+        error: formatStorageErrorMessage(uploadError.message),
       };
     }
 
