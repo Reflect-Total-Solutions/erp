@@ -9,14 +9,15 @@ import { SUPPLIER_INVOICE_ELIGIBLE_JOB_STATUSES } from "@/lib/supplier-invoice-h
 // GET /api/jobs/approved
 // Returns visible APPROVED Jobs with calculated supplier invoice expenses and remaining budget
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const canAccess =
       (await checkSessionPermission(session, "supplierInvoices", "create")) ||

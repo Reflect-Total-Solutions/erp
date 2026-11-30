@@ -13,14 +13,15 @@ export async function GET(
   _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const { id } = await params;
     const workflow = await prisma.approvalWorkflow.findUnique({

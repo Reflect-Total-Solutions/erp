@@ -16,14 +16,15 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ attId: string }> }
 ) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const { attId } = await params;
     const { searchParams } = new URL(req.url);

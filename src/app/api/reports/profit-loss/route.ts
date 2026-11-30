@@ -6,14 +6,15 @@ import { generateProfitLossReport } from "@/lib/profit-loss-report";
 // GET /api/reports/profit-loss
 // Generates comprehensive Job financial analysis, cost saving/overrun, additional expenses, and net profit
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const isAuthorized = await checkSessionPermission(session, "profitLoss", "view");
     if (!isAuthorized) {

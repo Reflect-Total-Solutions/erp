@@ -13,14 +13,15 @@ import { getOrCreateSupplierPaymentSettings } from "@/lib/supplier-payment-notif
 // GET /api/supplier-payments/reports
 // Executive Payment Reports: KPI totals, Supplier summary, Job breakdown, Aging buckets & export rows
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const canView = await checkSessionPermission(session, "supplierPayments", "view");
     if (!canView) {

@@ -37,14 +37,15 @@ function enrichWorkflowPermissions(wf: any, userId: string, canApprovePerm: bool
 
 // GET /api/approval-workflows
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const [canViewRequests, canViewTemplates, canApprovePerm, canRejectPerm] =
       await Promise.all([

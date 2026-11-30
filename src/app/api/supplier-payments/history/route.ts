@@ -10,14 +10,15 @@ import { getOrCreateSupplierPaymentSettings } from "@/lib/supplier-payment-notif
 // GET /api/supplier-payments/history
 // Full chronological Supplier Payment transaction ledger with filters & audit details
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const canViewHistory =
       (await checkSessionPermission(session, "supplierPayments", "viewHistory")) ||

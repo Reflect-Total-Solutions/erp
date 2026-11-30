@@ -15,14 +15,15 @@ let lastAutoSweepTime = 0;
 // GET /api/notifications
 // Fetches current authenticated user's ERP notifications + unread count.
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const { searchParams } = new URL(req.url);
     const category = searchParams.get("category")?.trim() || "";

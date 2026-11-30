@@ -43,14 +43,15 @@ class HttpValidationError extends Error {
 
 // GET /api/supplier-invoices
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const isAuthorized = await checkSessionPermission(session, "supplierInvoices", "view");
     if (!isAuthorized) {

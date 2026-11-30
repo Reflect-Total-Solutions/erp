@@ -45,14 +45,15 @@ class HttpPaymentError extends Error {
 // Loads eligible active (non-cancelled) Supplier Invoices with real-time derived payment state,
 // countdown badges, filtering, search, and KPI summary totals.
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const canView = await checkSessionPermission(session, "supplierPayments", "view");
     if (!canView) {

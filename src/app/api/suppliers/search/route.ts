@@ -5,14 +5,15 @@ import { getSession } from "@/lib/auth";
 // GET /api/suppliers/search
 // Real-time server-side search for suppliers by name, code, contact person, phone, email
 export async function GET(req: NextRequest) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const { searchParams } = new URL(req.url);
     const search = searchParams.get("search")?.trim() || "";

@@ -12,14 +12,15 @@ import { DEFAULT_COMPANY_TIMEZONE } from "@/lib/supplier-payment-date";
 
 // GET /api/supplier-payments/settings
 export async function GET() {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json(
+      { success: false, error: "Unauthorized access. Please log in." },
+      { status: 401 }
+    );
+  }
+
   try {
-    const session = await getSession();
-    if (!session) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized access. Please log in." },
-        { status: 401 }
-      );
-    }
 
     const canView =
       (await checkSessionPermission(session, "supplierPayments", "view")) ||
