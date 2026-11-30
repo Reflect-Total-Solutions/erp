@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/prisma";
+import { prisma, supportsIouRequestedComponents } from "@/lib/prisma";
 import { roundFinancial } from "@/lib/financial";
 import { getSession } from "@/lib/auth";
 import { jobUpdateSchema } from "@/lib/validations/job";
@@ -12,6 +12,16 @@ import { PO_ACTIVE_COMMITMENT_STATUSES } from "@/lib/po-financial";
 import { computeJobFinancialAnalysis } from "@/lib/job-financial-analysis";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { computeDerivedPaymentSummary, toDateKey } from "@/lib/supplier-payment-date";
+import { hydrateIouRequestedComponentsFallback, serializeIou } from "@/lib/iou-helpers";
+import { serializeClientPo } from "@/lib/client-po-helpers";
+import {
+  serializeJobApprovalStageInstance,
+  serializeJobApprovalWorkflow,
+} from "@/lib/job-approval-helpers";
+import {
+  WORKFLOW_DETAIL_INCLUDE,
+  serializeApprovalWorkflow,
+} from "@/lib/approval-engine";
 
 // GET /api/jobs/[id]
 export async function GET(
@@ -64,6 +74,42 @@ export async function GET(
         approvals: {
           orderBy: { createdAt: "desc" },
           include: { user: { select: { id: true, name: true, email: true } } },
+        },
+        approvalWorkflow: {
+          include: {
+            stages: {
+              orderBy: { stageNumber: "asc" },
+              include: {
+                assignedApprover: { select: { id: true, name: true, email: true } },
+                substituteApprover: { select: { id: true, name: true, email: true } },
+              },
+            },
+          },
+        },
+        approvalStageInstances: {
+          orderBy: [{ cycleNumber: "asc" }, { stageNumber: "asc" }],
+          include: {
+            assignedApprover: { select: { id: true, name: true, email: true } },
+            substituteApprover: { select: { id: true, name: true, email: true } },
+            actualReviewer: { select: { id: true, name: true, email: true } },
+          },
+        },
+        clientPos: {
+          where: { deletedAt: null },
+          orderBy: [{ expiryDate: "asc" }, { createdAt: "desc" }],
+          include: {
+            createdBy: { select: { id: true, name: true } },
+            updatedBy: { select: { id: true, name: true } },
+          },
+        },
+        additionalCostApprovals: {
+          select: {
+            id: true,
+            status: true,
+            additionalAmountRequested: true,
+            approvedAdditionalAmount: true,
+            rejectedAdditionalAmount: true,
+          },
         },
         invoice: {
           include: {
@@ -138,16 +184,19 @@ export async function GET(
       );
     }
 
-    // Fetch assigned suppliers and Additional Job Expenses in parallel
+    // Fetch assigned suppliers, Additional Job Expenses, and IOUs in parallel
     const [
       suppliers,
       additionalExpenseRows,
+      jobIouRows,
+      approvedIouExpenseRows,
       canViewFinancialSummary,
       canViewOriginalCosts,
       canViewActualSupplierCosts,
       canCreateAdditionalExpense,
       canEditAdditionalExpense,
       canCancelAdditionalExpense,
+      canViewIous,
     ] = await Promise.all([
       prisma.supplier.findMany({
         where: {
@@ -173,12 +222,73 @@ export async function GET(
             },
           })
         : Promise.resolve([]),
+      (prisma as any).iou
+        ? (prisma as any).iou
+            .findMany({
+              where: { jobId: id, deletedAt: null },
+              orderBy: { createdAt: "desc" },
+              include: {
+                job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
+                requestedBy: { select: { id: true, name: true, email: true } },
+                approvedBy: { select: { id: true, name: true } },
+                issuedBy: { select: { id: true, name: true } },
+                ...(supportsIouRequestedComponents(prisma)
+                  ? {
+                      requestedComponents: {
+                        orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
+                      },
+                    }
+                  : {}),
+                settlements: {
+                  where: { deletedAt: null },
+                  orderBy: { createdAt: "desc" },
+                  include: {
+                    employee: { select: { id: true, name: true, email: true } },
+                    items: { where: { status: "ACTIVE" } },
+                  },
+                },
+                returns: { where: { status: "RECORDED" } },
+                reimbursements: { where: { status: "PAID" } },
+              },
+            })
+            .then((rows: any[]) =>
+              supportsIouRequestedComponents(prisma)
+                ? rows
+                : hydrateIouRequestedComponentsFallback(prisma, rows)
+            )
+        : Promise.resolve([]),
+      (prisma as any).iouSettlementExpenseItem
+        ? (prisma as any).iouSettlementExpenseItem.findMany({
+            where: {
+              jobId: id,
+              status: "ACTIVE",
+              settlement: {
+                deletedAt: null,
+                status: "APPROVED",
+              },
+            },
+            include: {
+              settlement: {
+                select: {
+                  id: true,
+                  settlementNumber: true,
+                  status: true,
+                  deletedAt: true,
+                  iouId: true,
+                  iou: { select: { iouNumber: true } },
+                  employee: { select: { name: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
       checkSessionPermission(session, "jobs", "viewFinancialSummary"),
       checkSessionPermission(session, "jobs", "viewOriginalCosts"),
       checkSessionPermission(session, "jobs", "viewActualSupplierCosts"),
       checkSessionPermission(session, "jobs", "createAdditionalExpense"),
       checkSessionPermission(session, "jobs", "editAdditionalExpense"),
       checkSessionPermission(session, "jobs", "cancelAdditionalExpense"),
+      checkSessionPermission(session, "ious", "view"),
     ]);
 
     const approvedRevenue =
@@ -192,6 +302,7 @@ export async function GET(
       costItems: job.costItems || [],
       supplierInvoices: job.supplierInvoices || [],
       additionalExpenses: additionalExpenseRows || [],
+      iouSettlementExpenses: approvedIouExpenseRows || [],
     });
 
     const formattedSupplierInvoices = (job.supplierInvoices || []).map((inv: any) => {
@@ -363,6 +474,9 @@ export async function GET(
             originalRate: canViewOriginalCosts ? r.originalRate : 0,
             originalJobCost: canViewOriginalCosts ? r.originalJobCost : 0,
             actualInvoiceCost: canViewActualSupplierCosts ? r.actualInvoiceCost : 0,
+            actualIouCost: r.actualIouCost ?? 0,
+            totalItemActualCost:
+              (canViewActualSupplierCosts ? r.actualInvoiceCost : 0) + (r.actualIouCost ?? 0),
             invoicedAmount: canViewActualSupplierCosts ? r.invoicedAmount : 0,
             costDifference:
               canViewOriginalCosts && canViewActualSupplierCosts ? r.costDifference : 0,
@@ -375,10 +489,12 @@ export async function GET(
               ? r.outstandingInvoiceAmount
               : 0,
             linkedInvoices: canViewActualSupplierCosts ? r.linkedInvoices : [],
+            linkedIouSettlements: r.linkedIouSettlements || [],
           })),
           unlinkedItems: canViewActualSupplierCosts
             ? analysis.comparison.unlinkedItems
             : [],
+          unbudgetedIouItems: analysis.comparison.unbudgetedIouItems || [],
           totals: {
             originalJobCost: canViewOriginalCosts
               ? analysis.comparison.totals.originalJobCost
@@ -386,6 +502,11 @@ export async function GET(
             actualInvoiceCost: canViewActualSupplierCosts
               ? analysis.comparison.totals.actualInvoiceCost
               : 0,
+            actualIouCost: analysis.comparison.totals.actualIouCost ?? 0,
+            totalItemActualCost:
+              (canViewActualSupplierCosts
+                ? analysis.comparison.totals.actualInvoiceCost
+                : 0) + (analysis.comparison.totals.actualIouCost ?? 0),
             costDifference:
               canViewOriginalCosts && canViewActualSupplierCosts
                 ? analysis.comparison.totals.costDifference
@@ -410,6 +531,7 @@ export async function GET(
             unlinkedActualCost: canViewActualSupplierCosts
               ? analysis.comparison.totals.unlinkedActualCost
               : 0,
+            unbudgetedIouCost: analysis.comparison.totals.unbudgetedIouCost ?? 0,
           },
         }
       : undefined;
@@ -638,6 +760,79 @@ export async function GET(
           activePoCount: activeCommittedPos.length,
           totalPoCount: pos.length,
           remainingUncommittedBudget: approvedJobValue - totalCommittedPoValue,
+        };
+      })(),
+      ious: canViewIous || canViewFinancialSummary ? (jobIouRows || []).map(serializeIou) : [],
+      iouSummary: (() => {
+        const serialized = (jobIouRows || []).map(serializeIou);
+        const issued = serialized.filter((i: any) =>
+          ["ISSUED", "PARTIALLY_SETTLED", "AWAITING_REIMBURSEMENT", "SETTLED"].includes(
+            String(i.status).toUpperCase()
+          )
+        );
+        return {
+          totalIousCount: serialized.length,
+          issuedIousCount: issued.length,
+          totalIssuedAmount: issued.reduce((s: number, i: any) => s + Number(i.amountIssued || 0), 0),
+          totalSettledAmount: issued.reduce((s: number, i: any) => s + Number(i.totalSettledAmount || 0), 0),
+          totalReturnedAmount: issued.reduce((s: number, i: any) => s + Number(i.totalReturnedAmount || 0), 0),
+          remainingBalance: issued.reduce((s: number, i: any) => s + Number(i.remainingBalance || 0), 0),
+          reimbursementDue: issued.reduce((s: number, i: any) => s + Number(i.reimbursementDue || 0), 0),
+        };
+      })(),
+      approvalWorkflowId: job.approvalWorkflowId || null,
+      currentApprovalStage: job.currentApprovalStage || 1,
+      approvalWorkflow: job.approvalWorkflow
+        ? serializeJobApprovalWorkflow(job.approvalWorkflow)
+        : null,
+      approvalStageInstances: (job.approvalStageInstances || []).map(
+        serializeJobApprovalStageInstance
+      ),
+      dynamicApprovalWorkflow: await (async () => {
+        const dynWf = await prisma.approvalWorkflow.findFirst({
+          where: {
+            moduleKey: "jobs",
+            operationKey: "JOB_APPROVAL",
+            recordId: job.id,
+          },
+          orderBy: { cycleNumber: "desc" },
+          include: WORKFLOW_DETAIL_INCLUDE,
+        });
+        return dynWf ? serializeApprovalWorkflow(dynWf) : null;
+      })(),
+      clientPos: (job.clientPos || []).map((cpo: any) =>
+        serializeClientPo({ ...cpo, job })
+      ),
+      clientPoSummary: (() => {
+        const serialized = (job.clientPos || []).map((cpo: any) =>
+          serializeClientPo({ ...cpo, job })
+        );
+        const nonCancelled = serialized.filter((c: any) => c.status !== "CANCELLED");
+        return {
+          totalCount: serialized.length,
+          activeCount: serialized.filter((c: any) => c.status === "ACTIVE").length,
+          expiringSoonCount: serialized.filter((c: any) => c.status === "EXPIRING_SOON").length,
+          expiredCount: serialized.filter((c: any) => c.status === "EXPIRED").length,
+          totalClientPoValue: nonCancelled.reduce(
+            (sum: number, c: any) => sum + Number(c.poValue || 0),
+            0
+          ),
+        };
+      })(),
+      additionalCostSummary: (() => {
+        const rows = job.additionalCostApprovals || [];
+        return {
+          totalRequestsCount: rows.length,
+          pendingCount: rows.filter((r: any) => r.status === "PENDING").length,
+          pendingAmount: rows
+            .filter((r: any) => r.status === "PENDING")
+            .reduce((s: number, r: any) => s + Number(r.additionalAmountRequested || 0), 0),
+          approvedAdditionalAmount: rows
+            .filter((r: any) => ["APPROVED", "PARTIALLY_APPROVED"].includes(r.status))
+            .reduce((s: number, r: any) => s + Number(r.approvedAdditionalAmount || 0), 0),
+          rejectedAdditionalAmount: rows
+            .filter((r: any) => ["REJECTED", "PARTIALLY_APPROVED"].includes(r.status))
+            .reduce((s: number, r: any) => s + Number(r.rejectedAdditionalAmount || 0), 0),
         };
       })(),
     };
@@ -1182,7 +1377,13 @@ export async function DELETE(
 
       // 1. Strict Financial Dependency Protection (Section 2 & 5)
       // Block permanent deletion if Job has active supplier invoices, active additional expenses, customer invoices, or Purchase Orders
-      const [activeSupplierInvoices, activeAdditionalExpenses, customerInvoice, linkedPurchaseOrders] = await Promise.all([
+      const [
+        activeSupplierInvoices,
+        activeAdditionalExpenses,
+        customerInvoice,
+        linkedPurchaseOrders,
+        linkedIous,
+      ] = await Promise.all([
         prisma.supplierInvoice.findMany({
           where: {
             jobId: id,
@@ -1208,13 +1409,20 @@ export async function DELETE(
           where: { jobId: id },
           select: { id: true, poNumber: true, status: true, deletedAt: true },
         }),
+        (prisma as any).iou
+          ? (prisma as any).iou.findMany({
+              where: { jobId: id, deletedAt: null },
+              select: { id: true, iouNumber: true, status: true },
+            })
+          : Promise.resolve([]),
       ]);
 
       if (
         activeSupplierInvoices.length > 0 ||
         activeAdditionalExpenses.length > 0 ||
         customerInvoice ||
-        linkedPurchaseOrders.length > 0
+        linkedPurchaseOrders.length > 0 ||
+        linkedIous.length > 0
       ) {
         const reasons: string[] = [];
         if (activeSupplierInvoices.length > 0) {
@@ -1244,6 +1452,14 @@ export async function DELETE(
               .join(", ")})`
           );
         }
+        if (linkedIous.length > 0) {
+          reasons.push(
+            `${linkedIous.length} IOU(s) (${linkedIous
+              .map((i: any) => i.iouNumber)
+              .slice(0, 3)
+              .join(", ")})`
+          );
+        }
 
         return NextResponse.json(
           {
@@ -1257,6 +1473,7 @@ export async function DELETE(
               additionalExpensesCount: activeAdditionalExpenses.length,
               customerInvoiceNumber: customerInvoice?.invoiceNumber || null,
               purchaseOrdersCount: linkedPurchaseOrders.length,
+              iousCount: linkedIous.length,
             },
           },
           { status: 422 }

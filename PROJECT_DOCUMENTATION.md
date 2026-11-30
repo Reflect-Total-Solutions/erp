@@ -5,7 +5,7 @@
 > **Database:** PostgreSQL (Neon.tech Serverless Postgres with Connection Pooling)  
 > **Object Storage:** Supabase Cloud Storage  
 > **Organization:** Reflect Total Solutions (Pvt) Ltd.  
-> **Document Last Updated:** November 2026  
+> **Document Last Updated:** November 29, 2026  
 
 ---
 
@@ -24,6 +24,11 @@
    - [3.8 Profit & Loss Analysis & Financial Reporting](#38-profit--loss-analysis--financial-reporting)
    - [3.9 Role-Based Access Control (RBAC) & Permissions](#39-role-based-access-control-rbac--permissions)
    - [3.10 System Audit Controller](#310-system-audit-controller)
+   - [3.11 IOU Management & Employee Advances](#311-iou-management--employee-advances)
+   - [3.12 IOU Settlement & Expense Recognition](#312-iou-settlement--expense-recognition)
+   - [3.13 Client PO Management](#313-client-po-management)
+   - [3.14 Additional Cost Overrun Approvals](#314-additional-cost-overrun-approvals)
+   - [3.15 Dynamic Approval Stages & Approval Template Management](#315-dynamic-approval-stages--approval-template-management)
 4. [Financial Invariants & Core Accounting Logic](#4-financial-invariants--core-accounting-logic)
    - [4.1 Formula Reference](#41-formula-reference)
    - [4.2 Separation of Procurement Commitments vs Realized Costs](#42-separation-of-procurement-commitments-vs-realized-costs)
@@ -71,7 +76,7 @@
 ┌───────────────────┴───────────────────────────────┴────────────────────┐
 │                       Application & Security Layer                    │
 │   • Argon2id Hashing             • Jose JWT Stateless Cookie Engine   │
-│   • Granular 11-Module RBAC      • Decimal.js Financial Rounding      │
+│   • Granular 13-Module RBAC      • Decimal.js Financial Rounding      │
 │   • Excel (XLSX) Ingestion       • Nodemailer & Resend Email Dispatch │
 └───────────────────▲───────────────────────────────▲────────────────────┘
                     │                               │
@@ -84,7 +89,7 @@
 │   • Pooled: neondb-pooler    │   │   • supplier-invoices              │
 │   • Direct: neondb (direct)  │   │   • purchase-orders                │
 │   • Automated Daily Backups  │   │   • supplier-payments              │
-│   • 39 Relational Tables     │   │   • job-additional-expenses        │
+│   • 49 Relational Tables     │   │   • job-additional-expenses        │
 └──────────────────────────────┘   └────────────────────────────────────┘
 ```
 
@@ -213,7 +218,7 @@
 ### 3.9 Role-Based Access Control (RBAC) & Permissions
 - **Route:** `/admin/access-control`
 - **Architecture:**
-  - **11 System Modules:** `dashboard`, `jobs`, `suppliers`, `purchaseOrders`, `approvals`, `supplierInvoices`, `supplierPayments`, `invoices`, `profitLoss`, `accessControl`, `auditController`.
+  - **16 System Modules:** `dashboard`, `jobs`, `suppliers`, `purchaseOrders`, `approvals` (Cost Approval), `approvalStages` (Approval Stages & Workflow Templates), `jobApprovals`, `clientPos`, `additionalApprovals`, `supplierInvoices`, `supplierPayments`, `invoices`, `profitLoss`, `ious`, `iouSettlements`, `accessControl`, `auditController`.
   - **3 Core Roles:**
     - `admin`: Unrestricted administrative, financial, configuration, and user management authority.
     - `supervisor`: Operational oversight, job approval, PO creation/approval, invoice validation, team-level visibility.
@@ -226,7 +231,51 @@
 ### 3.10 System Audit Controller
 - **Route:** `/admin/audit-controller`
 - **Purpose:** Immutable compliance ledger capturing every state change across the system.
-- **Data Captured:** User ID, Target Entity (`Job`, `SupplierInvoice`, `PurchaseOrder`, `SupplierPayment`, `User`), Action (`CREATE`, `UPDATE`, `DELETE`, `APPROVE`, `REVERSE`), Previous State JSON, New State JSON, IP Address, and User Agent.
+- **Data Captured:** User ID, Target Entity (`Job`, `SupplierInvoice`, `PurchaseOrder`, `SupplierPayment`, `Iou`, `IouSettlement`, `User`), Action (`CREATE`, `UPDATE`, `DELETE`, `APPROVE`, `ISSUE`, `REVERSE`), Previous State JSON, New State JSON, IP Address, and User Agent.
+
+---
+
+### 3.11 IOU Management & Employee Advances
+- **Routes:** `/admin/ious`, `/admin/ious/[id]`
+- **Purpose:** Controlled cash advance workflow linked to eligible approved/active Jobs (`DRAFT -> SUBMITTED -> APPROVED -> ISSUED -> PARTIALLY_SETTLED / AWAITING_REIMBURSEMENT / SETTLED`, plus `REJECTED` / `CANCELLED`).
+- **Individual Job Component Selection:** Selecting an Approved Job automatically loads its existing `JobCostCategory` and `JobCostItem` quotation lines (`/api/ious/meta?jobId=...`), allowing category/job select-all or individual checkbox selection without altering the immutable Job quotation, persisting relational links in `IouRequestedComponent`.
+- **Segregation of Duties:** Non-admin creators/requesters cannot approve or reject their own IOUs.
+- **Cash Returns & Reimbursements:** Supports partial/full cash returns (`IouReturn`, numbered `IOU-RET-YYYY-XXXX`) and employee excess reimbursements (`IouReimbursement`, numbered `IOU-RMB-YYYY-XXXX`) with concurrency-safe `FOR UPDATE` row locking during financial recalculation.
+
+---
+
+### 3.12 IOU Settlement & Expense Recognition
+- **Routes:** `/admin/iou-settlements`, `/admin/iou-settlements/create`, `/admin/iou-settlements/[id]`, `/admin/iou-settlements/[id]/edit`
+- **Purpose:** Records staged or final actual expenses against an issued IOU (`DRAFT -> SUBMITTED -> APPROVED / REJECTED / CANCELLED`).
+- **Dual Expense Line Classification:**
+  1. **Existing Budgeted Component:** Links to a `JobCostItem` from the Job's quotation without mutating the immutable baseline cost, displaying prior Supplier Invoice and approved IOU spend on that item.
+  2. **New / Unbudgeted Component (`isUnbudgeted = true`):** Captures unexpected job purchases without fabricating or altering `JobCostItem` quotation rows.
+- **Attachments:** Bills and receipts are server-validated by binary magic bytes (`PDF`, `JPG/JPEG`, `PNG`, `WebP`, `DOC/DOCX` up to 15 MB) and stored in the private `iou-settlements` Supabase Storage bucket, accessible only via authenticated API routes with automatic orphan cleanup on DB failure.
+
+---
+
+### 3.13 Client PO Management
+- **Routes:** `/admin/client-pos`, `/admin/client-pos/[id]`
+- **Purpose:** Manages Customer Purchase Orders issued by clients to the company for Approved/Active Jobs (`ACTIVE`, `EXPIRING_SOON`, `EXPIRED`, `CANCELLED` derived dynamically in `Asia/Colombo` timezone), strictly separate from Supplier Purchase Orders and Job Quotation Revenue.
+- **Attachments:** Private `client-pos` Supabase bucket downloaded/previewed via authenticated signed URLs (`/api/client-pos/[id]/document`).
+
+---
+
+### 3.14 Additional Cost Overrun Approvals
+- **Routes:** `/admin/additional-approvals`, `/admin/additional-approvals/[id]`
+- **Purpose:** Evaluates IOU settlement lines on submission against component-wise approved IOU allocations (`IouRequestedComponent`), generating `AdditionalCostApproval` overrun requests with `APPROVE`, `PARTIAL_APPROVE`, `REJECT`, and `CANCEL` decisions and strict self-approval segregation. Integrated into Centralized Dynamic Approval Stages for optional multi-stage routing.
+
+---
+
+### 3.15 Dynamic Approval Stages & Approval Template Management
+- **Routes:** `/admin/approval-stages`, `/admin/approvals?tab=workflows`, `/admin/approval-workflows/[id]` (plus legacy `/admin/job-approval-settings` redirect)
+- **Main Capabilities:**
+  - **Unlimited Dynamic Stage Configuration:** No hardcoded stage cap (supports `1..25+` configurable stages per template, custom stage names/descriptions, stage activation, and move-up/down reordering).
+  - **Cross-Module Policy Matrix:** Centralized control over `jobs` (`JOB_APPROVAL`), `purchaseOrders` (`PO_APPROVAL`), `additionalApprovals` (`ADDITIONAL_COST_APPROVAL`), `ious` (`IOU_APPROVAL`), `iouSettlements` (`IOU_SETTLEMENT_APPROVAL`), `supplierInvoices` (`SUPPLIER_INVOICE_APPROVAL`), and `supplierPayments` (`SUPPLIER_PAYMENT_APPROVAL`) with toggleable `requireApproval` and `isActive` controls.
+  - **Multi-Approver Stage Rules:** Per-stage `ANY_ONE` (any single assigned approver advances the stage) or `ALL_REQUIRED` (every assigned approver must explicitly approve before advancing), backed by searchable active ERP user pickers.
+  - **Immutable Runtime Snapshots:** Starting/submitting a workflow (`startApprovalWorkflowTx`) captures immutable copies of templates, stage names, order, rules, and approvers (`ApprovalWorkflow`, `ApprovalWorkflowStage`, `ApprovalWorkflowApprover`). Future template edits affect new workflows only.
+  - **Strict Sequential Progression & Authorization:** Uses PostgreSQL `SELECT ... FOR UPDATE` row locking (`executeApprovalWorkflowActionTx`). Only the active `PENDING` stage can be decided, out-of-order requests return `422`, and only users explicitly assigned to that stage can approve or reject (`403` for unassigned users regardless of Admin/Supervisor role). Rejections mark remaining `WAITING` stages `SUPERSEDED`, preserve full `ApprovalActionHistory`, and support new cycle resubmission.
+  - **Deduplicated Notifications & Centralized Queue:** Dispatches idempotent `Notification` alerts (`category: "APPROVAL_WORKFLOW"`, `dedupKey`) on stage activation, completion, rejection, and finalization, and renders inline stage trackers on Job Details, PO Details, IOU Details, IOU Settlement Details, Additional Approval Details, and the Approval Center queue.
 
 ---
 
@@ -237,7 +286,8 @@ Approved Job Revenue (Quotation Value)
   │
   ├─► LESS: Total Actual Cost
   │     ├── Actual Supplier Invoices (Active, non-cancelled)
-  │     └── Job Additional Expenses (Transport, Labour, Fuel, etc.)
+  │     ├── Job Additional Expenses (Transport, Labour, Fuel, etc.)
+  │     └── Approved IOU Settlement Expenses (Budgeted & Unbudgeted)
   │
   └─► EQUALS: Realized Gross Profit
         │
@@ -254,7 +304,9 @@ $$\text{Actual Supplier Cost} = \sum_{j \in \text{ActiveInvoices}} \text{Invoice
 
 $$\text{Additional Expenses} = \sum_{k \in \text{ActiveExpenses}} \text{Expense}_k.\text{amount} \quad (\text{where } \text{linkedInvoiceId} = \text{null})$$
 
-$$\text{Total Actual Cost} = \text{Actual Supplier Cost} + \text{Additional Expenses}$$
+$$\text{Approved IOU Settlement Expenses} = \sum_{m \in \text{ActiveItems of APPROVED IouSettlements}} \text{Item}_m.\text{amount}$$
+
+$$\text{Total Actual Cost} = \text{Actual Supplier Cost} + \text{Additional Expenses} + \text{Approved IOU Settlement Expenses}$$
 
 $$\text{Cost Difference} = \text{Original Cost} - \text{Actual Supplier Cost}$$
 
@@ -299,6 +351,14 @@ $$\text{Profit Margin (\%)} = \begin{cases} \left( \frac{\text{Gross Profit}}{\t
 > `linkedSupplierInvoiceId === null`
 > This prevents an item already claimed on an invoice from being added again as a direct job expense.
 
+> [!IMPORTANT]
+> **IOU Accounting Rules (No Double-Counting):**
+> - An IOU Advance (`Iou.amountRequested`, `amountApproved`, `amountIssued`) is a temporary advance to an employee and is **NEVER** a Job expense.
+> - Only `IouSettlementExpenseItem` rows (`status = ACTIVE`) belonging to an **`APPROVED`** `IouSettlement` contribute to **Total Actual Cost** and **Profit & Loss**. Draft, Submitted, Rejected, or Cancelled settlements do **NOT** affect Job P&L.
+> - Cash returns (`IouReturn`) reduce `remainingBalance` only; they are never negative Job expenses.
+> - Employee reimbursements (`IouReimbursement`) settle excess spent (`totalSettled + totalReturned - amountIssued`) and are never counted as a second Job expense.
+> - Budgeted IOU items link to `JobCostItem` without mutating the immutable original quotation cost (`totalCost`); unbudgeted items (`isUnbudgeted = true`, `jobCostItemId = null`) track additional job costs separately.
+
 ---
 
 ## 5. Database Architecture & Data Models
@@ -340,11 +400,28 @@ erDiagram
 
     SupplierPayment ||--o{ SupplierPaymentAuditLog : audits
     JobAdditionalExpense ||--o{ JobAdditionalExpenseAuditLog : audits
+
+    Job ||--o{ Iou : advances
+    Job ||--o{ IouRequestedComponent : scopes_components
+    Job ||--o{ IouSettlement : expenses
+    Iou ||--o{ IouRequestedComponent : requests_components
+    Iou ||--o{ IouApprovalHistory : tracks
+    Iou ||--o{ IouAuditLog : audits
+    Iou ||--o{ IouSettlement : settled_by
+    Iou ||--o{ IouReturn : refunded_by
+    Iou ||--o{ IouReimbursement : reimbursed_by
+    JobCostCategory ||--o{ IouRequestedComponent : categorizes_iou_req
+    JobCostItem ||--o{ IouRequestedComponent : requested_in_iou
+    IouSettlement ||--o{ IouSettlementExpenseItem : itemizes
+    IouSettlement ||--o{ IouSettlementAttachment : attaches
+    IouSettlement ||--o{ IouSettlementAuditLog : audits
+    JobCostItem ||--o{ IouSettlementExpenseItem : settles_budgeted
+    IouSettlementExpenseItem ||--o{ IouSettlementAttachment : line_receipts
 ```
 
 ---
 
-### 5.2 Model Dictionary (39 Tables)
+### 5.2 Model Dictionary (50 Tables)
 
 | Model Name | Table Name | Purpose | Key Relations |
 |---|---|---|---|
@@ -387,6 +464,28 @@ erDiagram
 | `Notification` | `notifications` | System and payment reminder notification center | `User` |
 | `JobAdditionalExpense` | `job_additional_expenses` | Direct site expenses (transport, fuel, labour) | `Job`, `audits` |
 | `JobAdditionalExpenseAuditLog` | `job_additional_expense_audit_logs` | Audit trail for job expense modifications | `JobAdditionalExpense`, `actor` |
+| `IouNumberSequence` | `iou_number_sequences` | Atomic yearly sequences for `IOU`, `IOU-SET`, `IOU-RET`, `IOU-RMB` | Series key (`prefix-YYYY`) |
+| `Iou` | `ious` | Employee job cash advances and live balance rollups | `Job`, `requestedBy`, `requestedComponents`, `settlements`, `returns`, `reimbursements` |
+| `IouRequestedComponent` | `iou_requested_components` | Relational join linking an IOU Request to individual `JobCostCategory` & `JobCostItem` components | `Iou`, `Job`, `JobCostCategory`, `JobCostItem` |
+| `IouApprovalHistory` | `iou_approval_history` | Step-by-step workflow transition log for IOUs | `Iou`, `user` |
+| `IouAuditLog` | `iou_audit_logs` | Immutable JSON change audit trail for IOUs | `Iou`, `user` |
+| `IouSettlement` | `iou_settlements` | Staged or full expense settlement headers against issued IOUs | `Iou`, `Job`, `employee`, `items`, `attachments` |
+| `IouSettlementExpenseItem` | `iou_settlement_expense_items` | Budgeted (`JobCostItem`) & unbudgeted actual spend lines | `IouSettlement`, `Job`, `JobCostItem` |
+| `IouSettlementAttachment` | `iou_settlement_attachments` | Private bill/receipt metadata & SHA-256 hashes (Supabase `iou-settlements`) | `IouSettlement`, `IouSettlementExpenseItem` |
+| `IouReturn` | `iou_returns` | Unspent IOU cash returned by employees (`RECORDED` / `CANCELLED`) | `Iou`, `Job`, `receivedBy` |
+| `IouReimbursement` | `iou_reimbursements` | Employee reimbursement records when approved spend exceeds issued advance | `Iou`, `IouSettlement`, `employee` |
+| `IouSettlementAuditLog` | `iou_settlement_audit_logs` | Immutable audit log for settlements, approvals, and attachments | `IouSettlement`, `Iou`, `user` |
+| `ClientPo` | `client_pos` | Customer Purchase Orders linked to Approved/Active Jobs | `Job`, `auditLogs`, `createdBy` |
+| `ClientPoAuditLog` | `client_po_audit_logs` | Immutable audit log for Client PO actions and expiry updates | `ClientPo`, `user` |
+| `AdditionalCostApproval` | `additional_cost_approvals` | Overrun authorization requests triggered when IOU settlement exceeds baseline | `Iou`, `IouSettlement`, `Job`, `history` |
+| `AdditionalCostApprovalHistory` | `additional_cost_approval_history` | Decision timeline for overrun approvals (`APPROVE`, `PARTIAL_APPROVE`, `REJECT`) | `AdditionalCostApproval`, `user` |
+| `ApprovalTemplate` | `approval_templates` | Reusable cross-module multi-stage approval workflow templates (`isDefault`, `requireApproval`) | `stages`, `workflows`, `createdBy` |
+| `ApprovalTemplateStage` | `approval_template_stages` | Ordered unlimited stage definitions (`stageOrder`, `approvalRule`: `ANY_ONE`/`ALL_REQUIRED`) | `ApprovalTemplate`, `approvers` |
+| `ApprovalTemplateStageApprover` | `approval_template_stage_approvers` | Assigned active ERP users authorized to review a template stage | `ApprovalTemplateStage`, `User` |
+| `ApprovalWorkflow` | `approval_workflows` | Immutable runtime workflow instance per record/cycle (`WF-YYYY-XXXX`) | `ApprovalTemplate`, `stages`, `histories`, `notifications` |
+| `ApprovalWorkflowStage` | `approval_workflow_stages` | Runtime snapshot of each sequential stage (`WAITING`, `PENDING`, `APPROVED`, `REJECTED`, `SUPERSEDED`) | `ApprovalWorkflow`, `approvers` |
+| `ApprovalWorkflowApprover` | `approval_workflow_approvers` | Snapshot of assigned stage reviewers and individual approvals/rejections | `ApprovalWorkflowStage`, `User` |
+| `ApprovalActionHistory` | `approval_action_histories` | Immutable audit timeline of submissions, stage approvals, comments, and rejections | `ApprovalWorkflow`, `actorUser` |
 
 ---
 
@@ -466,6 +565,37 @@ All user passwords are encrypted using `argon2id`, the winner of the Password Ha
 | `GET` | `/api/audit` | Query immutable system audit logs |
 | `POST` | `/api/cron/payment-reminders` | Scheduled runner for payment reminder emails/alerts |
 
+### IOU Management & IOU Settlement
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET/POST` | `/api/ious` | List IOUs (filtered & paginated) / Create draft or submitted IOU |
+| `GET` | `/api/ious/meta` | Eligible Jobs, authorized employees, and (`?jobId=...`) Job cost categories/components |
+| `GET` | `/api/ious/eligible` | Issued IOUs eligible for settlement with Job cost components |
+| `GET/PATCH/DELETE` | `/api/ious/[id]` | IOU detail with settlements/returns/reimbursements/audit / Update / Soft-delete |
+| `POST` | `/api/ious/[id]/workflow` | Transition IOU (`SUBMIT`, `APPROVE`, `REJECT`, `ISSUE`, `CANCEL`, `RETURN_TO_DRAFT`) |
+| `POST` | `/api/ious/[id]/returns` | Record cash return of unspent IOU funds |
+| `PATCH` | `/api/ious/[id]/returns/[returnId]` | Cancel a recorded IOU cash return with mandatory reason |
+| `POST` | `/api/ious/[id]/reimbursements` | Record employee reimbursement for overspent approved settlements |
+| `GET/PATCH` | `/api/ious/[id]/reimbursements/[reimbursementId]` | View / Approve / Mark Paid / Cancel reimbursement + download receipt |
+| `GET/POST` | `/api/iou-settlements` | List settlements / Create multi-line settlement with multipart receipt uploads |
+| `GET/PATCH/DELETE` | `/api/iou-settlements/[id]` | Settlement detail / Update draft or approved-reapproval / Soft-delete |
+| `POST` | `/api/iou-settlements/[id]/workflow` | Transition settlement (`SUBMIT`, `APPROVE`, `REJECT`, `CANCEL`, `RETURN_TO_DRAFT`) |
+| `POST` | `/api/iou-settlements/[id]/attachments` | Upload additional settlement-level or line-level bills/receipts |
+| `GET/DELETE` | `/api/iou-settlements/attachments/[attId]` | Authenticated download / Delete bill attachment from DB + Supabase |
+
+### Centralized Approval Stages, Templates & Workflows
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET/POST` | `/api/approval-stages/templates` | List templates, ERP approval operations registry & active users / Create multi-stage template (`1..N` stages) |
+| `GET/PATCH/DELETE` | `/api/approval-stages/templates/[id]` | View template / Update future template stages, rules, or `requireApproval` / Safe deactivate or delete |
+| `GET/POST` | `/api/approval-workflows` | Centralized workflow dashboard queue (`my-pending`, `my-completed`, `all`, `rejected`, `completed`) / Start workflow |
+| `GET` | `/api/approval-workflows/[id]` | Full workflow details with ordered stage snapshots, approvers & action history |
+| `POST` | `/api/approval-workflows/[id]/action` | Transactional `APPROVE`, `REJECT`, or `COMMENT` with `FOR UPDATE` locking & business record status sync |
+| `GET/POST` | `/api/jobs/[id]/approval` | Multi-stage job quotation `APPROVE` / `REJECT` / `MOVE_TO_PENDING` (`RESUBMIT`) and approval history |
+| `POST` | `/api/purchase-orders/[id]/approval` | Multi-stage PO `SUBMIT`, `APPROVE`, `REJECT`, `ISSUE`, `RETURN_TO_DRAFT`, `CANCEL` (aliased at `/approve`) |
+| `GET/POST` | `/api/additional-approvals/[id]` & `/decision` | View overrun approval details / Multi-stage decision (`APPROVE`, `PARTIAL_APPROVE`, `REJECT`, `CANCEL`) |
+| `GET/POST` | `/api/client-pos` & `/api/client-pos/[id]/document` | Manage Client Purchase Orders & stream private Client PO documents via signed URLs |
+
 ---
 
 ## 8. Environment Configuration & Variables Guide
@@ -478,8 +608,7 @@ cp .env.example .env
 
 | Variable Name | Required | Default / Example | Purpose |
 |---|---|---|---|
-| `DATABASE_URL` | **Yes** | `postgresql://user:pass@ep-spring-...-pooler...neon.tech/neondb?sslmode=require` | Pooled connection string (port 5432 / pgbouncer) used by Prisma at runtime |
-| `DIRECT_URL` | **Yes** | `postgresql://user:pass@ep-spring-...neon.tech/neondb?sslmode=require` | Direct database connection string used for Prisma migrations and schema push |
+| `DATABASE_URL` | **Yes** | `postgresql://postgres:pass@localhost:5432/Erp?schema=public` | Active PostgreSQL connection string used by Prisma at runtime and CLI migrations (switch local/Neon by commenting/uncommenting `DATABASE_URL`) |
 | `JWT_SECRET` | **Yes** | 64-byte random hex string | Cryptographic key used by Jose to sign and verify session JWTs |
 | `ADMIN_EMAIL` | **Yes** | `admin@reflecterp.com` | Default super-admin email seeded on initial setup |
 | `ADMIN_INITIAL_PASSWORD` | **Yes** | `ChangeMe@123!` | Initial password assigned to the seeded super-admin account |
@@ -530,6 +659,7 @@ cp .env.example .env
    - `purchase-orders`
    - `supplier-payments`
    - `job-additional-expenses`
+   - `iou-settlements` *(Required **Private** bucket for IOU settlement bills, receipts, and reimbursement proofs)*
 
 5. **Synchronize Database Schema:**
    Apply the Prisma schema to your PostgreSQL database:
@@ -543,15 +673,21 @@ cp .env.example .env
    ```bash
    npm run db:seed
    ```
-   *This seeds the default roles (`admin`, `supervisor`, `employee`), the complete granular permissions matrix, default PO sequences, default company departments, payment settings, and creates the primary administrator account.*
+   *This seeds the default roles (`admin`, `supervisor`, `employee`), the complete granular permissions matrix (including `ious` and `iouSettlements` modules), default PO sequences, default company departments, payment settings, and creates the primary administrator account.*
 
-7. **Launch the Development Server:**
+7. **Run Automated Verification Tests:**
+   ```bash
+   npm test
+   npm run test:permissions
+   ```
+
+8. **Launch the Development Server:**
    ```bash
    npm run dev
    ```
    The ERP application will be available at **[http://localhost:3100](http://localhost:3100)**.
 
-8. **Log In:**
+9. **Log In:**
    - **Email:** `admin@reflecterp.com`
    - **Password:** Value of `ADMIN_INITIAL_PASSWORD` in your `.env` (e.g. `ChangeMe@123!`)
    - Upon first login, you will be prompted to set a new password.
@@ -568,7 +704,7 @@ cp .env.example .env
    - **Build Command:** `npm run build` *(runs `prisma generate && next build`)*
    - **Output Directory:** `.next`
    - **Install Command:** `npm install`
-3. **Configure Environment Variables:** Add all production variables in the Vercel Project Settings (`DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_INITIAL_PASSWORD`, `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`).
+3. **Configure Environment Variables:** Add all production variables in the Vercel Project Settings (`DATABASE_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_INITIAL_PASSWORD`, `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`).
 4. **Next.js 16 Build Compatibility:**
    - [next.config.mjs](file:///d:/Reflective/erp/next.config.mjs) is configured with `serverExternalPackages: ["argon2"]` to bundle binary cryptographic bindings cleanly.
    - Dynamic route parameters across `/admin/jobs/[id]`, `/admin/purchase-orders/[id]`, etc., are wrapped with `<Suspense>` boundaries to satisfy Next.js 16 Partial Prerendering and Cache Component requirements.
@@ -601,6 +737,29 @@ cp .env.example .env
   3. Click **Reverse Payment**.
   4. Provide a mandatory operational justification (e.g., "Cheque returned by bank", "Duplicate transfer entry").
   5. The system reverses the payment, updates the invoice `paidAmount` and `outstandingBalance`, and logs an immutable entry to `SupplierPaymentAuditLog`.
+
+---
+
+## 12. Recent Extensions: Client PO, Component-Wise IOU Allocation, Additional Approval, Cost Approval & Multi-Stage Job Approval
+
+1. **Client PO Management (`/admin/client-pos`, `/admin/client-pos/[id]`)**
+   - Manages **customer Purchase Orders** linked to Approved/Active Jobs (`ClientPo`, `ClientPoAuditLog`, `ClientPoStatus`), kept strictly separate from Supplier Purchase Orders and Approved Job Quotation Revenue.
+   - Requires Customer PO Number, Job, Expiry Date, PO Value, and Original Document upload stored in private Supabase Storage bucket `client-pos` (`uploadClientPoDocument`, downloaded/previewed via signed URLs at `/api/client-pos/[id]/document`).
+   - Dynamically computes expiry status in `Asia/Colombo` timezone (`ACTIVE`, `EXPIRING_SOON` ≤ 14 days, `EXPIRED`, `CANCELLED`) and appears in a dedicated **Client POs** tab on Job Details (`/admin/jobs/[id]`).
+2. **Component-Wise IOU Amount Allocation (`IouRequestedComponent`)**
+   - Extends IOU Request creation/editing (`/admin/ious`) so users select individual `JobCostItem` components and specify a **Requested IOU Amount** per component; the sum drives `amountRequested` without altering immutable original Job quotation estimates.
+   - `POST /api/ious/[id]/workflow` (`APPROVE`) records component-level `approvedAmount` baselines as the reference cap for settlement overrun detection.
+3. **Additional Approval for IOU Settlement Overruns (`/admin/additional-approvals`, `/admin/additional-approvals/[id]`)**
+   - Automatically evaluates active expense lines against approved component allocations whenever an `IouSettlement` transitions to `SUBMITTED`, generating `AdditionalCostApproval` + `AdditionalCostApprovalHistory` records for any `actualExpenseAmount > approvedIouAmount` overrun (including unbudgeted items).
+   - Supports `APPROVE`, `PARTIAL_APPROVE`, `REJECT`, and `CANCEL` decisions with mandatory reason enforcement, receipt previewing, and strict self-approval prevention.
+   - **P&L Accounting Integrity:** `src/lib/profit-loss-report.ts` and `GET /api/reports/profit-loss/export` expose `approvedOverrunAdditionalCost`, `pendingOverrunAdditionalCost`, and `rejectedOverrunAdditionalCost` transparently as informational breakdowns while actual settlement incurred expenses remain the sole source in `totalActualCost` (zero double-counting).
+4. **Cost Approval (`/admin/approvals`)**
+   - Renamed visible navigation, page titles, and module display name from *Approval* / *Approval Management* to **Cost Approval** while preserving internal RBAC module key `approvals` for backwards compatibility with existing role/user permission policies and audit trails.
+5. **Configurable Multi-Stage Job Approval (`/admin/approval-stages` & `/admin/job-approval-settings`)**
+   - Unified under the centralized **Dynamic Approval Stages & Approval Template Management System** (`/admin/approval-stages`), replacing fixed 2/3/4 stage caps with unlimited sequential stages (`ApprovalTemplate`, `ApprovalTemplateStage`, `ApprovalWorkflow`, `ApprovalWorkflowStage`, `ApprovalWorkflowApprover`, `ApprovalActionHistory`) across Jobs, Purchase Orders, Additional Cost Approvals, IOUs, IOU Settlements, Supplier Invoices, and Supplier Payments.
+   - `POST /api/jobs/[id]/approval` and `POST /api/approval-workflows/[id]/action` enforce strict sequential progression (`Stage 1 -> Stage 2 -> ...`), `ANY_ONE` vs `ALL_REQUIRED` multi-approver rules, block unassigned users (including Administrators) with HTTP `403` when a stage specifies assigned approvers, halt on rejection (`SUPERSEDED` remaining stages), preserve prior cycles intact on resubmission, dispatch deduplicated `Notification` alerts (`category: "APPROVAL_WORKFLOW"`), and render reusable `<ApprovalWorkflowTracker />` timelines across module detail pages and the Approval Center queue.
+6. **RBAC Additions:** Registered granular module keys `approvalStages`, `clientPos`, `additionalApprovals`, and `jobApprovals` in `src/lib/permissions.ts` and `src/components/admin/views/access-control-view.tsx`.
+7. **Automated Verification:** Added unit tests (`scripts/test-enhancements-suite.ts`, `scripts/test-dynamic-approvals.ts`) and live PostgreSQL integration verification (`scripts/test-enhancements-db.ts` via `npm run test:db` and `scripts/test-dynamic-approvals-db.ts` via `npm run test:dynamic:db`).
 
 ---
 

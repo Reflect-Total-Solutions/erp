@@ -7,16 +7,56 @@ import { PrismaClient } from "@prisma/client";
 
 const globalForPrisma = globalThis as unknown as {
   prisma?: PrismaClient;
-  prismaRefreshAttempted?: boolean;
+  prismaLastRefreshAttemptMs?: number;
   prismaStaleWarningLogged?: boolean;
 };
 
-function hasModelField(anyClient: any, modelName: string, fieldName: string): boolean {
+function createFreshPrismaClientInstance(): PrismaClient {
+  try {
+    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => any })
+      ?.getBuiltinModule;
+    if (typeof getBuiltin === "function") {
+      const mod = getBuiltin("module");
+      const pathMod = getBuiltin("path");
+      if (mod?.createRequire) {
+        const anchor = pathMod ? pathMod.join(process.cwd(), "package.json") : `${process.cwd()}/package.json`;
+        const req = mod.createRequire(anchor);
+        if (req?.cache) {
+          for (const key of Object.keys(req.cache)) {
+            if (
+              key.includes("@prisma\\client") ||
+              key.includes("@prisma/client") ||
+              key.includes(".prisma\\client") ||
+              key.includes(".prisma/client")
+            ) {
+              delete req.cache[key];
+            }
+          }
+        }
+        const pkg = req("@prisma/client");
+        if (pkg?.PrismaClient) {
+          return new pkg.PrismaClient({ log: ["error"] });
+        }
+      }
+    }
+  } catch {
+    // Fallback to static PrismaClient import if runtime module reload is unavailable
+  }
+  return new PrismaClient({
+    log: ["error"],
+  });
+}
+
+export function hasModelField(anyClient: any, modelName: string, fieldName: string): boolean {
   const fields = anyClient?._runtimeDataModel?.models?.[modelName]?.fields;
-  return (
-    Array.isArray(fields) &&
-    fields.some((f: any) => f?.name === fieldName || f?.dbName === fieldName)
-  );
+  if (!Array.isArray(fields)) return true; // If runtime DMMF metadata is unavailable, avoid false negatives
+  return fields.some((f: any) => f?.name === fieldName || f?.dbName === fieldName);
+}
+
+export function supportsIouRequestedComponents(client: unknown): boolean {
+  const anyClient = client as any;
+  if (!anyClient || !anyClient.iouRequestedComponent) return false;
+  return hasModelField(anyClient, "Iou", "requestedComponents");
 }
 
 export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
@@ -31,7 +71,28 @@ export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
     !anyClient.supplierPaymentSettings ||
     !anyClient.notification ||
     !anyClient.jobAdditionalExpense ||
-    !anyClient.jobAdditionalExpenseAuditLog
+    !anyClient.jobAdditionalExpenseAuditLog ||
+    !anyClient.iou ||
+    !anyClient.iouRequestedComponent ||
+    !anyClient.iouSettlement ||
+    !anyClient.iouSettlementExpenseItem ||
+    !anyClient.iouSettlementAttachment ||
+    !anyClient.iouReturn ||
+    !anyClient.iouReimbursement ||
+    !anyClient.clientPo ||
+    !anyClient.clientPoAuditLog ||
+    !anyClient.additionalCostApproval ||
+    !anyClient.additionalCostApprovalHistory ||
+    !anyClient.jobApprovalWorkflow ||
+    !anyClient.jobApprovalWorkflowStage ||
+    !anyClient.jobApprovalStageInstance ||
+    !anyClient.approvalTemplate ||
+    !anyClient.approvalTemplateStage ||
+    !anyClient.approvalTemplateStageApprover ||
+    !anyClient.approvalWorkflow ||
+    !anyClient.approvalWorkflowStage ||
+    !anyClient.approvalWorkflowApprover ||
+    !anyClient.approvalActionHistory
   ) {
     return true;
   }
@@ -48,7 +109,12 @@ export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
     !hasModelField(anyClient, "SupplierInvoice", "budgetOverrideUsed") ||
     !hasModelField(anyClient, "SupplierInvoice", "paymentDueDate") ||
     !hasModelField(anyClient, "SupplierInvoice", "paymentStatus") ||
-    !hasModelField(anyClient, "SupplierInvoice", "paidAmount")
+    !hasModelField(anyClient, "SupplierInvoice", "paidAmount") ||
+    !hasModelField(anyClient, "Iou", "requestedComponents") ||
+    !hasModelField(anyClient, "IouRequestedComponent", "requestedAmount") ||
+    !hasModelField(anyClient, "IouRequestedComponent", "approvedAmount") ||
+    !hasModelField(anyClient, "Job", "approvalWorkflowId") ||
+    !hasModelField(anyClient, "Job", "currentApprovalStage")
   ) {
     return true;
   }
@@ -77,35 +143,48 @@ export function getPrisma(): PrismaClient {
   }
 
   if (!globalForPrisma.prisma) {
-    globalForPrisma.prisma = new PrismaClient({
+    const initialClient = new PrismaClient({
       log: ["error"],
     });
+    if (isStalePrismaClient(initialClient)) {
+      const reloaded = createFreshPrismaClientInstance();
+      if (!isStalePrismaClient(reloaded)) {
+        void initialClient.$disconnect().catch(() => {});
+        globalForPrisma.prisma = reloaded;
+        return globalForPrisma.prisma;
+      }
+      void reloaded.$disconnect().catch(() => {});
+    }
+    globalForPrisma.prisma = initialClient;
     return globalForPrisma.prisma;
   }
 
   if (isStalePrismaClient(globalForPrisma.prisma)) {
-    if (!globalForPrisma.prismaRefreshAttempted) {
-      globalForPrisma.prismaRefreshAttempted = true;
-      const candidate = new PrismaClient({
-        log: ["error"],
-      });
+    const now = Date.now();
+    const lastAttempt = globalForPrisma.prismaLastRefreshAttemptMs || 0;
+    if (now - lastAttempt > 5000) {
+      globalForPrisma.prismaLastRefreshAttemptMs = now;
+      const candidate = createFreshPrismaClientInstance();
       // Replace global singleton only if the newly instantiated client actually has the new delegates
       if (!isStalePrismaClient(candidate)) {
+        const staleOld = globalForPrisma.prisma;
         globalForPrisma.prisma = candidate;
+        globalForPrisma.prismaStaleWarningLogged = false;
+        void staleOld.$disconnect().catch(() => {});
       } else {
-        // Dispose temporary candidate silently if the Node require cache is pre-regenerate
+        // Dispose temporary candidate silently if disk generation has not finished yet
         void candidate.$disconnect().catch(() => {});
         if (!globalForPrisma.prismaStaleWarningLogged) {
           globalForPrisma.prismaStaleWarningLogged = true;
           console.warn(
-            "[Prisma] Cached @prisma/client is out of sync with prisma/schema.prisma. Please restart `npm run dev` to load the regenerated Prisma Client."
+            "[Prisma] Cached @prisma/client is out of sync with prisma/schema.prisma. Run `npx prisma generate` and restart `npm run dev` to load regenerated Prisma Client models."
           );
         }
       }
     } else if (!globalForPrisma.prismaStaleWarningLogged) {
       globalForPrisma.prismaStaleWarningLogged = true;
       console.warn(
-        "[Prisma] Cached @prisma/client is out of sync with prisma/schema.prisma. Please restart `npm run dev` to load the regenerated Prisma Client."
+        "[Prisma] Cached @prisma/client is out of sync with prisma/schema.prisma. Run `npx prisma generate` and restart `npm run dev` to load regenerated Prisma Client models."
       );
     }
   }

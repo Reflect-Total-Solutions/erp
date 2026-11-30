@@ -6,9 +6,8 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
 
 // ─── RBAC ────────────────────────────────────────────────────────────────────
@@ -175,6 +174,66 @@ model User {
   cancelledAdditionalExpenses    JobAdditionalExpense[]         @relation("JobAdditionalExpenseCancelledBy")
   additionalExpenseAuditLogs     JobAdditionalExpenseAuditLog[] @relation("JobAdditionalExpenseAuditUser")
 
+  // IOU Management & IOU Settlement inverse relations
+  requestedIous                  Iou[]                          @relation("IouRequestedBy")
+  createdIous                    Iou[]                          @relation("IouCreatedBy")
+  updatedIous                    Iou[]                          @relation("IouUpdatedBy")
+  submittedIous                  Iou[]                          @relation("IouSubmittedBy")
+  approvedIous                   Iou[]                          @relation("IouApprovedBy")
+  rejectedIous                   Iou[]                          @relation("IouRejectedBy")
+  issuedIous                     Iou[]                          @relation("IouIssuedBy")
+  cancelledIous                  Iou[]                          @relation("IouCancelledBy")
+  iouApprovalHistories           IouApprovalHistory[]           @relation("IouApprovalActor")
+  iouAuditLogs                   IouAuditLog[]                  @relation("IouAuditActor")
+  employeeIouSettlements         IouSettlement[]                @relation("IouSettlementEmployee")
+  createdIouSettlements          IouSettlement[]                @relation("IouSettlementCreatedBy")
+  updatedIouSettlements          IouSettlement[]                @relation("IouSettlementUpdatedBy")
+  submittedIouSettlements        IouSettlement[]                @relation("IouSettlementSubmittedBy")
+  approvedIouSettlements         IouSettlement[]                @relation("IouSettlementApprovedBy")
+  rejectedIouSettlements         IouSettlement[]                @relation("IouSettlementRejectedBy")
+  cancelledIouSettlements        IouSettlement[]                @relation("IouSettlementCancelledBy")
+  cancelledIouExpenseItems       IouSettlementExpenseItem[]     @relation("IouExpenseItemCancelledBy")
+  uploadedIouAttachments         IouSettlementAttachment[]      @relation("IouAttachmentUploadedBy")
+  iouSettlementAuditLogs         IouSettlementAuditLog[]        @relation("IouSettlementAuditActor")
+  receivedIouReturns             IouReturn[]                    @relation("IouReturnReceivedBy")
+  returnedIouReturns             IouReturn[]                    @relation("IouReturnReturnedBy")
+  createdIouReturns              IouReturn[]                    @relation("IouReturnCreatedBy")
+  cancelledIouReturns            IouReturn[]                    @relation("IouReturnCancelledBy")
+  employeeIouReimbursements      IouReimbursement[]             @relation("IouReimbursementEmployee")
+  authorizedIouReimbursements    IouReimbursement[]             @relation("IouReimbursementAuthorizedBy")
+  paidIouReimbursements          IouReimbursement[]             @relation("IouReimbursementPaidBy")
+  createdIouReimbursements       IouReimbursement[]             @relation("IouReimbursementCreatedBy")
+  cancelledIouReimbursements     IouReimbursement[]             @relation("IouReimbursementCancelledBy")
+
+  // Client PO inverse relations
+  createdClientPos               ClientPo[]                     @relation("ClientPoCreatedBy")
+  updatedClientPos               ClientPo[]                     @relation("ClientPoUpdatedBy")
+  cancelledClientPos             ClientPo[]                     @relation("ClientPoCancelledBy")
+  clientPoAuditLogs              ClientPoAuditLog[]             @relation("ClientPoAuditActor")
+
+  // Additional Cost Approval (IOU Settlement Overruns) inverse relations
+  employeeAdditionalApprovals    AdditionalCostApproval[]       @relation("AdditionalCostEmployee")
+  decidedAdditionalApprovals     AdditionalCostApproval[]       @relation("AdditionalCostDecidedBy")
+  additionalCostHistories        AdditionalCostApprovalHistory[] @relation("AdditionalCostHistoryActor")
+
+  // Configurable Multi-Stage Job Approval inverse relations
+  createdJobApprovalWorkflows    JobApprovalWorkflow[]          @relation("JobWorkflowCreatedBy")
+  updatedJobApprovalWorkflows    JobApprovalWorkflow[]          @relation("JobWorkflowUpdatedBy")
+  assignedJobWorkflowStages      JobApprovalWorkflowStage[]     @relation("JobWorkflowStageApprover")
+  substituteJobWorkflowStages    JobApprovalWorkflowStage[]     @relation("JobWorkflowStageSubstitute")
+  assignedJobStageInstances      JobApprovalStageInstance[]     @relation("JobStageInstanceApprover")
+  substituteJobStageInstances    JobApprovalStageInstance[]     @relation("JobStageInstanceSubstitute")
+  reviewedJobStageInstances      JobApprovalStageInstance[]     @relation("JobStageInstanceReviewer")
+
+  // Dynamic Centralized Approval System inverse relations
+  createdApprovalTemplates       ApprovalTemplate[]             @relation("ApprovalTemplateCreatedBy")
+  updatedApprovalTemplates       ApprovalTemplate[]             @relation("ApprovalTemplateUpdatedBy")
+  approvalTemplateStageApprovers ApprovalTemplateStageApprover[] @relation("ApprovalTemplateStageUser")
+  submittedApprovalWorkflows     ApprovalWorkflow[]             @relation("ApprovalWorkflowSubmittedBy")
+  rejectedApprovalWorkflows      ApprovalWorkflow[]             @relation("ApprovalWorkflowRejectedBy")
+  assignedApprovalWorkflowUsers  ApprovalWorkflowApprover[]     @relation("ApprovalWorkflowApproverUser")
+  approvalActionHistories        ApprovalActionHistory[]        @relation("ApprovalActionHistoryActor")
+
   @@index([email, deletedAt])
   @@index([isActive, deletedAt])
   @@map("users")
@@ -282,12 +341,15 @@ model Job {
   fileHash       String?           @unique @map("file_hash")
   totalCost      Decimal?          @default(0) @map("total_cost") @db.Decimal(18, 2)
   grandTotal     Decimal?          @default(0) @map("grand_total") @db.Decimal(18, 2)
+  approvalWorkflowId   String?     @map("approval_workflow_id")
+  currentApprovalStage Int?        @default(1) @map("current_approval_stage")
   submittedById  String?           @map("submitted_by_id")
   updatedById    String?           @map("updated_by_id")
   deletedAt      DateTime?         @map("deleted_at")
   createdAt      DateTime          @default(now()) @map("created_at")
   updatedAt      DateTime          @updatedAt @map("updated_at")
 
+  approvalWorkflow       JobApprovalWorkflow?     @relation("JobAssignedWorkflow", fields: [approvalWorkflowId], references: [id], onDelete: SetNull)
   submittedBy    User?             @relation("JobSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
   updatedBy      User?             @relation("JobUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
   documents      JobDocument[]
@@ -296,12 +358,22 @@ model Job {
   costSummary    JobCostSummary?
   uploadLogs     JobUploadLog[]
   approvals      JobApproval[]
+  approvalStageInstances JobApprovalStageInstance[]
   invoice        Invoice?
+  clientPos      ClientPo[]
   supplierInvoices SupplierInvoice[]
   supplierInvoiceAttachments SupplierInvoiceAttachment[]
   purchaseOrders PurchaseOrder[]
   supplierPayments SupplierPayment[]
   additionalExpenses JobAdditionalExpense[]
+  ious             Iou[]
+  iouRequestedComponents IouRequestedComponent[]
+  iouSettlements   IouSettlement[]
+  iouSettlementExpenses IouSettlementExpenseItem[]
+  iouReturns       IouReturn[]
+  iouReimbursements IouReimbursement[]
+  additionalCostApprovals AdditionalCostApproval[]
+  dynamicApprovalWorkflows ApprovalWorkflow[]     @relation("ApprovalWorkflowJob")
 
   @@index([jobCode, deletedAt])
   @@index([status, deletedAt])
@@ -322,6 +394,8 @@ model JobCostCategory {
 
   job        Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
   items      JobCostItem[]
+  iouRequestedComponents IouRequestedComponent[]
+  additionalCostApprovals AdditionalCostApproval[]
 
   @@index([jobId])
   @@map("job_cost_categories")
@@ -346,6 +420,9 @@ model JobCostItem {
   category    JobCostCategory? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
   purchaseOrderItems   PurchaseOrderItem[]
   supplierInvoiceItems SupplierInvoiceItem[]
+  iouRequestedComponents IouRequestedComponent[]
+  iouSettlementExpenseItems IouSettlementExpenseItem[]
+  additionalCostApprovals AdditionalCostApproval[]
 
   @@index([jobId])
   @@index([categoryId])
@@ -427,15 +504,18 @@ model JobUploadLog {
 // ─── Job Approvals & Audit Trail ─────────────────────────────────────────────
 
 model JobApproval {
-  id             String    @id @default(cuid())
-  jobId          String    @map("job_id")
-  userId         String?   @map("user_id")
-  action         String    // "APPROVE" | "REJECT" | "SUBMIT" | "RESET"
-  previousStatus String    @map("previous_status")
-  newStatus      String    @map("new_status")
-  reason         String?   // Mandatory on REJECT or Admin status resets
-  notes          String?
-  createdAt      DateTime  @default(now()) @map("created_at")
+  id                   String    @id @default(cuid())
+  jobId                String    @map("job_id")
+  userId               String?   @map("user_id")
+  action               String    // "APPROVE" | "REJECT" | "SUBMIT" | "RESET" | "STAGE_APPROVED" | "STAGE_REJECTED" | "RESUBMIT"
+  stageNumber          Int?      @map("stage_number")
+  stageName            String?   @map("stage_name")
+  assignedApproverName String?   @map("assigned_approver_name")
+  previousStatus       String    @map("previous_status")
+  newStatus            String    @map("new_status")
+  reason               String?   // Mandatory on REJECT or Admin status resets
+  notes                String?
+  createdAt            DateTime  @default(now()) @map("created_at")
 
   job            Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
   user           User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -978,6 +1058,7 @@ model Notification {
   supplierInvoiceId String?          @map("supplier_invoice_id")
   supplierId        String?          @map("supplier_id")
   supplierPaymentId String?          @map("supplier_payment_id")
+  approvalWorkflowId String?         @map("approval_workflow_id")
   scheduledDateKey  String?          @map("scheduled_date_key")
   dedupKey          String?          @unique @map("dedup_key")
   metadata          Json?
@@ -989,6 +1070,7 @@ model Notification {
   supplierInvoice   SupplierInvoice? @relation(fields: [supplierInvoiceId], references: [id], onDelete: Cascade)
   supplier          Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
   supplierPayment   SupplierPayment? @relation(fields: [supplierPaymentId], references: [id], onDelete: Cascade)
+  approvalWorkflow  ApprovalWorkflow? @relation(fields: [approvalWorkflowId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead, createdAt])
   @@index([supplierInvoiceId, type])
@@ -1057,4 +1139,823 @@ model JobAdditionalExpenseAuditLog {
   @@index([jobId, createdAt])
   @@map("job_additional_expense_audit_logs")
 }
+
+// ─── IOU Management & IOU Settlement ─────────────────────────────────────────
+
+enum IouStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  ISSUED
+  PARTIALLY_SETTLED
+  AWAITING_REIMBURSEMENT
+  SETTLED
+  REJECTED
+  CANCELLED
+}
+
+enum IouSettlementStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum IouSettlementExpenseStatus {
+  ACTIVE
+  CANCELLED
+}
+
+enum IouReimbursementStatus {
+  PENDING
+  APPROVED
+  PAID
+  CANCELLED
+}
+
+model IouNumberSequence {
+  id           String   @id @default(cuid())
+  seriesKey    String   @unique @map("series_key")
+  lastSequence Int      @default(0) @map("last_sequence")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("iou_number_sequences")
+}
+
+model Iou {
+  id                    String               @id @default(cuid())
+  iouNumber             String               @unique @map("iou_number")
+  jobId                 String               @map("job_id")
+  requestedById         String               @map("requested_by_id")
+  iouDate               DateTime             @map("iou_date")
+  purpose               String
+  notes                 String?
+  currency              String               @default("LKR")
+  amountRequested       Decimal              @map("amount_requested") @db.Decimal(18, 2)
+  amountApproved        Decimal              @default(0) @map("amount_approved") @db.Decimal(18, 2)
+  amountIssued          Decimal              @default(0) @map("amount_issued") @db.Decimal(18, 2)
+  totalSettledAmount    Decimal              @default(0) @map("total_settled_amount") @db.Decimal(18, 2)
+  totalReturnedAmount   Decimal              @default(0) @map("total_returned_amount") @db.Decimal(18, 2)
+  totalReimbursedAmount Decimal              @default(0) @map("total_reimbursed_amount") @db.Decimal(18, 2)
+  remainingBalance      Decimal              @default(0) @map("remaining_balance") @db.Decimal(18, 2)
+  reimbursementDue      Decimal              @default(0) @map("reimbursement_due") @db.Decimal(18, 2)
+  status                IouStatus            @default(DRAFT)
+  issueMethod           String?              @map("issue_method")
+  issueReference        String?              @map("issue_reference")
+  submittedById         String?              @map("submitted_by_id")
+  submittedAt           DateTime?            @map("submitted_at")
+  approvedById          String?              @map("approved_by_id")
+  approvedAt            DateTime?            @map("approved_at")
+  rejectedById          String?              @map("rejected_by_id")
+  rejectedAt            DateTime?            @map("rejected_at")
+  rejectionReason       String?              @map("rejection_reason")
+  issuedById            String?              @map("issued_by_id")
+  issuedAt              DateTime?            @map("issued_at")
+  cancelledById         String?              @map("cancelled_by_id")
+  cancelledAt           DateTime?            @map("cancelled_at")
+  cancellationReason    String?              @map("cancellation_reason")
+  settledAt             DateTime?            @map("settled_at")
+  createdById           String?              @map("created_by_id")
+  updatedById           String?              @map("updated_by_id")
+  deletedAt             DateTime?            @map("deleted_at")
+  createdAt             DateTime             @default(now()) @map("created_at")
+  updatedAt             DateTime             @updatedAt @map("updated_at")
+
+  job                   Job                  @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  requestedBy           User                 @relation("IouRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  createdBy             User?                @relation("IouCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy             User?                @relation("IouUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  submittedBy           User?                @relation("IouSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
+  approvedBy            User?                @relation("IouApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  rejectedBy            User?                @relation("IouRejectedBy", fields: [rejectedById], references: [id], onDelete: SetNull)
+  issuedBy              User?                @relation("IouIssuedBy", fields: [issuedById], references: [id], onDelete: SetNull)
+  cancelledBy           User?                @relation("IouCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+
+  settlements           IouSettlement[]
+  returns               IouReturn[]
+  reimbursements        IouReimbursement[]
+  approvalHistory       IouApprovalHistory[]
+  auditLogs             IouAuditLog[]
+  requestedComponents   IouRequestedComponent[]
+  additionalApprovals   AdditionalCostApproval[]
+
+  @@index([jobId, deletedAt])
+  @@index([requestedById, deletedAt])
+  @@index([status, deletedAt])
+  @@index([iouDate])
+  @@index([createdById, deletedAt])
+  @@map("ious")
+}
+
+model IouApprovalHistory {
+  id             String   @id @default(cuid())
+  iouId          String   @map("iou_id")
+  userId         String?  @map("user_id")
+  action         String   // "CREATE" | "SUBMIT" | "APPROVE" | "REJECT" | "ISSUE" | "CANCEL" | "RETURN_TO_DRAFT" | "SETTLEMENT_UPDATE"
+  previousStatus String   @map("previous_status")
+  newStatus      String   @map("new_status")
+  reason         String?
+  notes          String?
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  iou            Iou      @relation(fields: [iouId], references: [id], onDelete: Cascade)
+  user           User?    @relation("IouApprovalActor", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([iouId, createdAt])
+  @@map("iou_approval_histories")
+}
+
+model IouRequestedComponent {
+  id                 String           @id @default(cuid())
+  iouId              String           @map("iou_id")
+  jobId              String           @map("job_id")
+  jobCostCategoryId  String?          @map("job_cost_category_id")
+  jobCostItemId      String           @map("job_cost_item_id")
+  categoryName       String           @map("category_name")
+  itemNumber         Int?             @map("item_number")
+  itemDescription    String           @map("item_description")
+  rcNrc              String?          @map("rc_nrc")
+  estimatedQuantity  Decimal          @default(1) @map("estimated_quantity") @db.Decimal(18, 4)
+  estimatedRate      Decimal          @default(0) @map("estimated_rate") @db.Decimal(18, 2)
+  estimatedTotalCost Decimal          @default(0) @map("estimated_total_cost") @db.Decimal(18, 2)
+  requestedAmount    Decimal          @default(0) @map("requested_amount") @db.Decimal(18, 2)
+  approvedAmount     Decimal          @default(0) @map("approved_amount") @db.Decimal(18, 2)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+
+  iou                Iou              @relation(fields: [iouId], references: [id], onDelete: Cascade)
+  job                Job              @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  jobCostCategory    JobCostCategory? @relation(fields: [jobCostCategoryId], references: [id], onDelete: SetNull)
+  jobCostItem        JobCostItem      @relation(fields: [jobCostItemId], references: [id], onDelete: Restrict)
+  additionalApprovals AdditionalCostApproval[]
+
+  @@unique([iouId, jobCostItemId])
+  @@index([iouId])
+  @@index([jobId])
+  @@index([jobCostCategoryId])
+  @@index([jobCostItemId])
+  @@map("iou_requested_components")
+}
+
+model IouAuditLog {
+  id           String   @id @default(cuid())
+  iouId        String   @map("iou_id")
+  userId       String?  @map("user_id")
+  action       String   // "CREATE" | "EDIT" | "SUBMIT" | "APPROVE" | "REJECT" | "ISSUE" | "CANCEL" | "RETURN_RECORDED" | "REIMBURSEMENT_RECORDED" | "SOFT_DELETE"
+  reason       String?
+  previousData Json?    @map("previous_data")
+  newData      Json?    @map("new_data")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  iou          Iou      @relation(fields: [iouId], references: [id], onDelete: Cascade)
+  user         User?    @relation("IouAuditActor", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([iouId, createdAt])
+  @@map("iou_audit_logs")
+}
+
+model IouSettlement {
+  id                 String                     @id @default(cuid())
+  settlementNumber   String                     @unique @map("settlement_number")
+  iouId              String                     @map("iou_id")
+  jobId              String                     @map("job_id")
+  employeeId         String                     @map("employee_id")
+  settlementDate     DateTime                   @map("settlement_date")
+  status             IouSettlementStatus        @default(DRAFT)
+  totalExpenseAmount Decimal                    @default(0) @map("total_expense_amount") @db.Decimal(18, 2)
+  notes              String?
+  requiresReapproval Boolean                    @default(false) @map("requires_reapproval")
+  reapprovalReason   String?                    @map("reapproval_reason")
+  submittedById      String?                    @map("submitted_by_id")
+  submittedAt        DateTime?                  @map("submitted_at")
+  approvedById       String?                    @map("approved_by_id")
+  approvedAt         DateTime?                  @map("approved_at")
+  rejectedById       String?                    @map("rejected_by_id")
+  rejectedAt         DateTime?                  @map("rejected_at")
+  rejectionReason    String?                    @map("rejection_reason")
+  cancelledById      String?                    @map("cancelled_by_id")
+  cancelledAt        DateTime?                  @map("cancelled_at")
+  cancellationReason String?                    @map("cancellation_reason")
+  createdById        String?                    @map("created_by_id")
+  updatedById        String?                    @map("updated_by_id")
+  deletedAt          DateTime?                  @map("deleted_at")
+  createdAt          DateTime                   @default(now()) @map("created_at")
+  updatedAt          DateTime                   @updatedAt @map("updated_at")
+
+  iou                Iou                        @relation(fields: [iouId], references: [id], onDelete: Restrict)
+  job                Job                        @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  employee           User                       @relation("IouSettlementEmployee", fields: [employeeId], references: [id], onDelete: Restrict)
+  createdBy          User?                      @relation("IouSettlementCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy          User?                      @relation("IouSettlementUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  submittedBy        User?                      @relation("IouSettlementSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
+  approvedBy         User?                      @relation("IouSettlementApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  rejectedBy         User?                      @relation("IouSettlementRejectedBy", fields: [rejectedById], references: [id], onDelete: SetNull)
+  cancelledBy        User?                      @relation("IouSettlementCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+
+  items              IouSettlementExpenseItem[]
+  attachments        IouSettlementAttachment[]
+  auditLogs          IouSettlementAuditLog[]
+  reimbursements     IouReimbursement[]
+  additionalApprovals AdditionalCostApproval[]
+
+  @@index([iouId, status])
+  @@index([jobId, status])
+  @@index([employeeId, status])
+  @@index([settlementDate])
+  @@index([deletedAt, createdAt])
+  @@map("iou_settlements")
+}
+
+model IouSettlementExpenseItem {
+  id                    String                     @id @default(cuid())
+  settlementId          String                     @map("settlement_id")
+  jobId                 String                     @map("job_id")
+  rowNumber             Int                        @default(1) @map("row_number")
+  expenseDate           DateTime                   @map("expense_date")
+  isUnbudgeted          Boolean                    @default(false) @map("is_unbudgeted")
+  jobCostCategoryId     String?                    @map("job_cost_category_id")
+  jobCostCategoryName   String?                    @map("job_cost_category_name")
+  jobCostItemId         String?                    @map("job_cost_item_id")
+  componentName         String                     @map("component_name")
+  expenseClassification String?                    @map("expense_classification")
+  description           String
+  vendorName            String?                    @map("vendor_name")
+  receiptNumber         String?                    @map("receipt_number")
+  quantity              Decimal?                   @db.Decimal(18, 4)
+  unit                  String?
+  unitPrice             Decimal?                   @map("unit_price") @db.Decimal(18, 2)
+  amount                Decimal                    @default(0) @db.Decimal(18, 2)
+  notes                 String?
+  status                IouSettlementExpenseStatus @default(ACTIVE)
+  cancellationReason    String?                    @map("cancellation_reason")
+  cancelledAt           DateTime?                  @map("cancelled_at")
+  cancelledById         String?                    @map("cancelled_by_id")
+  createdAt             DateTime                   @default(now()) @map("created_at")
+  updatedAt             DateTime                   @updatedAt @map("updated_at")
+
+  settlement            IouSettlement              @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  job                   Job                        @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  jobCostItem           JobCostItem?               @relation(fields: [jobCostItemId], references: [id], onDelete: SetNull)
+  cancelledBy           User?                      @relation("IouExpenseItemCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  attachments           IouSettlementAttachment[]
+  additionalApprovals   AdditionalCostApproval[]
+
+  @@index([settlementId])
+  @@index([jobId, status])
+  @@index([jobCostItemId])
+  @@map("iou_settlement_expense_items")
+}
+
+model IouSettlementAttachment {
+  id               String                    @id @default(cuid())
+  settlementId     String                    @map("settlement_id")
+  expenseItemId    String?                   @map("expense_item_id")
+  iouId            String?                   @map("iou_id")
+  jobId            String?                   @map("job_id")
+  scope            String                    @default("LINE_RECEIPT") // "SETTLEMENT_DOCUMENT" | "LINE_RECEIPT"
+  fileName         String                    @map("file_name")
+  originalFileName String?                   @map("original_file_name")
+  storedFileName   String?                   @map("stored_file_name")
+  bucketName       String                    @default("iou-settlements") @map("bucket_name")
+  storagePath      String                    @map("storage_path")
+  fileSize         String                    @map("file_size")
+  fileType         String?                   @map("file_type")
+  mimeType         String                    @map("mime_type")
+  fileUrl          String                    @map("file_url")
+  fileHash         String?                   @map("file_hash")
+  uploadedById     String?                   @map("uploaded_by_id")
+  deletedAt        DateTime?                 @map("deleted_at")
+  createdAt        DateTime                  @default(now()) @map("created_at")
+
+  settlement       IouSettlement             @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  expenseItem      IouSettlementExpenseItem? @relation(fields: [expenseItemId], references: [id], onDelete: Cascade)
+  uploadedBy       User?                     @relation("IouAttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([settlementId, deletedAt])
+  @@index([expenseItemId, deletedAt])
+  @@index([iouId])
+  @@index([jobId])
+  @@map("iou_settlement_attachments")
+}
+
+model IouReturn {
+  id                 String    @id @default(cuid())
+  returnNumber       String    @unique @map("return_number")
+  iouId              String    @map("iou_id")
+  jobId              String    @map("job_id")
+  returnDate         DateTime  @map("return_date")
+  amount             Decimal   @db.Decimal(18, 2)
+  paymentMethod      String    @map("payment_method")
+  referenceNumber    String?   @map("reference_number")
+  receivedById       String?   @map("received_by_id")
+  returnedById       String?   @map("returned_by_id")
+  notes              String?
+  status             String    @default("RECORDED") // "RECORDED" | "CANCELLED"
+  cancellationReason String?   @map("cancellation_reason")
+  cancelledAt        DateTime? @map("cancelled_at")
+  cancelledById      String?   @map("cancelled_by_id")
+  createdById        String?   @map("created_by_id")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  iou                Iou       @relation(fields: [iouId], references: [id], onDelete: Restrict)
+  job                Job       @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  receivedBy         User?     @relation("IouReturnReceivedBy", fields: [receivedById], references: [id], onDelete: SetNull)
+  returnedBy         User?     @relation("IouReturnReturnedBy", fields: [returnedById], references: [id], onDelete: SetNull)
+  createdBy          User?     @relation("IouReturnCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  cancelledBy        User?     @relation("IouReturnCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+
+  @@index([iouId, status])
+  @@index([jobId])
+  @@map("iou_returns")
+}
+
+model IouReimbursement {
+  id                     String                 @id @default(cuid())
+  reimbursementNumber    String                 @unique @map("reimbursement_number")
+  iouId                  String                 @map("iou_id")
+  settlementId           String?                @map("settlement_id")
+  jobId                  String                 @map("job_id")
+  employeeId             String                 @map("employee_id")
+  amount                 Decimal                @db.Decimal(18, 2)
+  status                 IouReimbursementStatus @default(PENDING)
+  paymentDate            DateTime?              @map("payment_date")
+  paymentMethod          String?                @map("payment_method")
+  referenceNumber        String?                @map("reference_number")
+  notes                  String?
+  attachmentName         String?                @map("attachment_name")
+  attachmentOriginalName String?                @map("attachment_original_name")
+  attachmentBucket       String?                @default("iou-settlements") @map("attachment_bucket")
+  attachmentStoragePath  String?                @map("attachment_storage_path")
+  attachmentSize         String?                @map("attachment_size")
+  attachmentMimeType     String?                @map("attachment_mime_type")
+  authorizedById         String?                @map("authorized_by_id")
+  authorizedAt           DateTime?              @map("authorized_at")
+  paidById               String?                @map("paid_by_id")
+  paidAt                 DateTime?              @map("paid_at")
+  cancelledById          String?                @map("cancelled_by_id")
+  cancelledAt            DateTime?              @map("cancelled_at")
+  cancellationReason     String?                @map("cancellation_reason")
+  createdById            String?                @map("created_by_id")
+  createdAt              DateTime               @default(now()) @map("created_at")
+  updatedAt              DateTime               @updatedAt @map("updated_at")
+
+  iou                    Iou                    @relation(fields: [iouId], references: [id], onDelete: Restrict)
+  settlement             IouSettlement?         @relation(fields: [settlementId], references: [id], onDelete: SetNull)
+  job                    Job                    @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  employee               User                   @relation("IouReimbursementEmployee", fields: [employeeId], references: [id], onDelete: Restrict)
+  authorizedBy           User?                  @relation("IouReimbursementAuthorizedBy", fields: [authorizedById], references: [id], onDelete: SetNull)
+  paidBy                 User?                  @relation("IouReimbursementPaidBy", fields: [paidById], references: [id], onDelete: SetNull)
+  cancelledBy            User?                  @relation("IouReimbursementCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  createdBy              User?                  @relation("IouReimbursementCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([iouId, status])
+  @@index([jobId])
+  @@index([employeeId])
+  @@map("iou_reimbursements")
+}
+
+model IouSettlementAuditLog {
+  id           String        @id @default(cuid())
+  settlementId String        @map("settlement_id")
+  iouId        String        @map("iou_id")
+  userId       String?       @map("user_id")
+  action       String        // "CREATE" | "EDIT" | "SUBMIT" | "APPROVE" | "REJECT" | "CANCEL" | "REAPPROVAL_TRIGGERED" | "ATTACHMENT_UPLOAD" | "ATTACHMENT_DELETE" | "ITEM_CANCEL"
+  reason       String?
+  previousData Json?         @map("previous_data")
+  newData      Json?         @map("new_data")
+  createdAt    DateTime      @default(now()) @map("created_at")
+
+  settlement   IouSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  user         User?         @relation("IouSettlementAuditActor", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([settlementId, createdAt])
+  @@index([iouId, createdAt])
+  @@map("iou_settlement_audit_logs")
+}
+
+// ─── Client PO Management ─────────────────────────────────────────────────────
+
+enum ClientPoStatus {
+  ACTIVE
+  EXPIRING_SOON
+  EXPIRED
+  CANCELLED
+}
+
+model ClientPo {
+  id                 String            @id @default(cuid())
+  poNumber           String            @map("po_number")
+  jobId              String            @map("job_id")
+  clientName         String?           @map("client_name")
+  poDate             DateTime?         @map("po_date")
+  expiryDate         DateTime          @map("expiry_date")
+  poValue            Decimal           @default(0) @map("po_value") @db.Decimal(18, 2)
+  currency           String            @default("LKR")
+  status             ClientPoStatus    @default(ACTIVE)
+  description        String?
+  fileName           String            @map("file_name")
+  originalFileName   String            @map("original_file_name")
+  storedFileName     String            @map("stored_file_name")
+  bucketName         String            @default("client-pos") @map("bucket_name")
+  storagePath        String            @map("storage_path")
+  fileSize           String?           @map("file_size")
+  fileType           String            @map("file_type")
+  mimeType           String?           @map("mime_type")
+  fileUrl            String?           @map("file_url")
+  fileHash           String?           @map("file_hash")
+  createdById        String?           @map("created_by_id")
+  updatedById        String?           @map("updated_by_id")
+  cancelledById      String?           @map("cancelled_by_id")
+  cancelledAt        DateTime?         @map("cancelled_at")
+  cancellationReason String?           @map("cancellation_reason")
+  deletedAt          DateTime?         @map("deleted_at")
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
+
+  job                Job               @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  createdBy          User?             @relation("ClientPoCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy          User?             @relation("ClientPoUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  cancelledBy        User?             @relation("ClientPoCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  auditLogs          ClientPoAuditLog[]
+
+  @@index([jobId, deletedAt])
+  @@index([poNumber, deletedAt])
+  @@index([expiryDate, deletedAt])
+  @@index([status, deletedAt])
+  @@map("client_pos")
+}
+
+model ClientPoAuditLog {
+  id           String    @id @default(cuid())
+  clientPoId   String    @map("client_po_id")
+  userId       String?   @map("user_id")
+  action       String    // "CREATE" | "EDIT" | "CANCEL" | "RESTORE" | "DOWNLOAD"
+  reason       String?
+  previousData Json?     @map("previous_data")
+  newData      Json?     @map("new_data")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  clientPo     ClientPo  @relation(fields: [clientPoId], references: [id], onDelete: Cascade)
+  user         User?     @relation("ClientPoAuditActor", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([clientPoId, createdAt])
+  @@map("client_po_audit_logs")
+}
+
+// ─── Additional Cost Approval (IOU Settlement Overruns) ────────────────────────
+
+enum AdditionalCostApprovalStatus {
+  PENDING
+  APPROVED
+  PARTIALLY_APPROVED
+  REJECTED
+  CANCELLED
+}
+
+model AdditionalCostApproval {
+  id                        String                       @id @default(cuid())
+  requestNumber             String                       @unique @map("request_number")
+  iouId                     String                       @map("iou_id")
+  settlementId              String                       @map("settlement_id")
+  settlementExpenseItemId   String                       @map("settlement_expense_item_id")
+  iouRequestedComponentId   String?                      @map("iou_requested_component_id")
+  jobId                     String                       @map("job_id")
+  jobCostCategoryId         String?                      @map("job_cost_category_id")
+  jobCostItemId             String?                      @map("job_cost_item_id")
+  employeeId                String                       @map("employee_id")
+  componentName             String                       @map("component_name")
+  isUnbudgeted              Boolean                      @default(false) @map("is_unbudgeted")
+  approvedIouAmount         Decimal                      @default(0) @map("approved_iou_amount") @db.Decimal(18, 2)
+  actualExpenseAmount       Decimal                      @default(0) @map("actual_expense_amount") @db.Decimal(18, 2)
+  additionalAmountRequested Decimal                      @default(0) @map("additional_amount_requested") @db.Decimal(18, 2)
+  approvedAdditionalAmount  Decimal                      @default(0) @map("approved_additional_amount") @db.Decimal(18, 2)
+  rejectedAdditionalAmount  Decimal                      @default(0) @map("rejected_additional_amount") @db.Decimal(18, 2)
+  status                    AdditionalCostApprovalStatus @default(PENDING)
+  decisionNotes             String?                      @map("decision_notes")
+  rejectionReason           String?                      @map("rejection_reason")
+  decidedById               String?                      @map("decided_by_id")
+  decidedAt                 DateTime?                    @map("decided_at")
+  createdAt                 DateTime                     @default(now()) @map("created_at")
+  updatedAt                 DateTime                     @updatedAt @map("updated_at")
+
+  iou                       Iou                          @relation(fields: [iouId], references: [id], onDelete: Restrict)
+  settlement                IouSettlement                @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  settlementExpenseItem     IouSettlementExpenseItem     @relation(fields: [settlementExpenseItemId], references: [id], onDelete: Cascade)
+  iouRequestedComponent     IouRequestedComponent?       @relation(fields: [iouRequestedComponentId], references: [id], onDelete: SetNull)
+  job                       Job                          @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  jobCostCategory           JobCostCategory?             @relation(fields: [jobCostCategoryId], references: [id], onDelete: SetNull)
+  jobCostItem               JobCostItem?                 @relation(fields: [jobCostItemId], references: [id], onDelete: SetNull)
+  employee                  User                         @relation("AdditionalCostEmployee", fields: [employeeId], references: [id], onDelete: Restrict)
+  decidedBy                 User?                        @relation("AdditionalCostDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  history                   AdditionalCostApprovalHistory[]
+
+  @@unique([settlementExpenseItemId])
+  @@index([status, createdAt])
+  @@index([jobId, status])
+  @@index([iouId, status])
+  @@index([settlementId])
+  @@index([employeeId])
+  @@map("additional_cost_approvals")
+}
+
+model AdditionalCostApprovalHistory {
+  id                       String                 @id @default(cuid())
+  additionalCostApprovalId String                 @map("additional_cost_approval_id")
+  userId                   String?                @map("user_id")
+  action                   String                 // "CREATED" | "RECALCULATED" | "APPROVED" | "PARTIALLY_APPROVED" | "REJECTED" | "CANCELLED"
+  previousStatus           String                 @map("previous_status")
+  newStatus                String                 @map("new_status")
+  approvedAmount           Decimal?               @map("approved_amount") @db.Decimal(18, 2)
+  rejectedAmount           Decimal?               @map("rejected_amount") @db.Decimal(18, 2)
+  reason                   String?
+  notes                    String?
+  createdAt                DateTime               @default(now()) @map("created_at")
+
+  additionalCostApproval   AdditionalCostApproval @relation(fields: [additionalCostApprovalId], references: [id], onDelete: Cascade)
+  user                     User?                  @relation("AdditionalCostHistoryActor", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([additionalCostApprovalId, createdAt])
+  @@map("additional_cost_approval_histories")
+}
+
+// ─── Configurable Multi-Stage Job Approval ────────────────────────────────────
+
+enum JobApprovalStageStatus {
+  WAITING
+  PENDING
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
+model JobApprovalWorkflow {
+  id          String                     @id @default(cuid())
+  name        String
+  description String?
+  stageCount  Int                        @map("stage_count") // 2 | 3 | 4
+  isDefault   Boolean                    @default(false) @map("is_default")
+  isActive    Boolean                    @default(true) @map("is_active")
+  createdById String?                    @map("created_by_id")
+  updatedById String?                    @map("updated_by_id")
+  createdAt   DateTime                   @default(now()) @map("created_at")
+  updatedAt   DateTime                   @updatedAt @map("updated_at")
+
+  createdBy   User?                      @relation("JobWorkflowCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy   User?                      @relation("JobWorkflowUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  stages      JobApprovalWorkflowStage[]
+  jobs        Job[]                      @relation("JobAssignedWorkflow")
+
+  @@index([isActive, isDefault])
+  @@map("job_approval_workflows")
+}
+
+model JobApprovalWorkflowStage {
+  id                   String              @id @default(cuid())
+  workflowId           String              @map("workflow_id")
+  stageNumber          Int                 @map("stage_number") // 1..4
+  stageName            String              @map("stage_name")
+  assignedApproverId   String?             @map("assigned_approver_id")
+  substituteApproverId String?             @map("substitute_approver_id")
+  isRequired           Boolean             @default(true) @map("is_required")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @updatedAt @map("updated_at")
+
+  workflow             JobApprovalWorkflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  assignedApprover     User?               @relation("JobWorkflowStageApprover", fields: [assignedApproverId], references: [id], onDelete: SetNull)
+  substituteApprover   User?               @relation("JobWorkflowStageSubstitute", fields: [substituteApproverId], references: [id], onDelete: SetNull)
+
+  @@unique([workflowId, stageNumber])
+  @@index([assignedApproverId])
+  @@index([substituteApproverId])
+  @@map("job_approval_workflow_stages")
+}
+
+model JobApprovalStageInstance {
+  id                   String                 @id @default(cuid())
+  jobId                String                 @map("job_id")
+  cycleNumber          Int                    @default(1) @map("cycle_number")
+  workflowId           String?                @map("workflow_id")
+  workflowName         String                 @map("workflow_name")
+  stageNumber          Int                    @map("stage_number")
+  stageName            String                 @map("stage_name")
+  assignedApproverId   String?                @map("assigned_approver_id")
+  assignedApproverName String?                @map("assigned_approver_name")
+  substituteApproverId String?                @map("substitute_approver_id")
+  substituteApproverName String?              @map("substitute_approver_name")
+  status               JobApprovalStageStatus @default(WAITING)
+  decision             String?                // "APPROVED" | "REJECTED"
+  actualReviewerId     String?                @map("actual_reviewer_id")
+  actualReviewerName   String?                @map("actual_reviewer_name")
+  comments             String?
+  rejectionReason      String?                @map("rejection_reason")
+  decidedAt            DateTime?              @map("decided_at")
+  createdAt            DateTime               @default(now()) @map("created_at")
+  updatedAt            DateTime               @updatedAt @map("updated_at")
+
+  job                  Job                    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  assignedApprover     User?                  @relation("JobStageInstanceApprover", fields: [assignedApproverId], references: [id], onDelete: SetNull)
+  substituteApprover   User?                  @relation("JobStageInstanceSubstitute", fields: [substituteApproverId], references: [id], onDelete: SetNull)
+  actualReviewer       User?                  @relation("JobStageInstanceReviewer", fields: [actualReviewerId], references: [id], onDelete: SetNull)
+
+  @@unique([jobId, cycleNumber, stageNumber])
+  @@index([jobId, status])
+  @@index([assignedApproverId, status])
+  @@index([substituteApproverId, status])
+  @@map("job_approval_stage_instances")
+}
+
+// ─── Dynamic Reusable Approval Stages & Templates System ─────────────────────
+
+enum StageApprovalRule {
+  ANY_ONE
+  ALL_REQUIRED
+}
+
+enum ApprovalWorkflowStatus {
+  IN_PROGRESS
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
+enum ApprovalStageInstanceStatus {
+  WAITING
+  PENDING
+  APPROVED
+  REJECTED
+  SKIPPED
+  SUPERSEDED
+}
+
+model ApprovalTemplate {
+  id              String                  @id @default(cuid())
+  name            String
+  moduleKey       String                  @map("module_key") // "jobs" | "purchaseOrders" | "ious" | "iouSettlements" | "additionalApprovals" | "supplierInvoices" | "supplierPayments"
+  operationKey    String                  @map("operation_key") // e.g. "JOB_APPROVAL" | "PO_APPROVAL" | "IOU_APPROVAL" | ...
+  description     String?
+  isActive        Boolean                 @default(true) @map("is_active")
+  isDefault       Boolean                 @default(false) @map("is_default")
+  requireApproval Boolean                 @default(true) @map("require_approval")
+  createdById     String?                 @map("created_by_id")
+  updatedById     String?                 @map("updated_by_id")
+  createdAt       DateTime                @default(now()) @map("created_at")
+  updatedAt       DateTime                @updatedAt @map("updated_at")
+
+  createdBy       User?                   @relation("ApprovalTemplateCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy       User?                   @relation("ApprovalTemplateUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  stages          ApprovalTemplateStage[]
+  workflows       ApprovalWorkflow[]
+
+  @@index([moduleKey, operationKey, isActive])
+  @@index([isDefault, isActive])
+  @@map("approval_templates")
+}
+
+model ApprovalTemplateStage {
+  id           String                          @id @default(cuid())
+  templateId   String                          @map("template_id")
+  stageOrder   Int                             @map("stage_order") // Dynamic unlimited positive integer: 1, 2, 3, ..., N
+  stageName    String                          @map("stage_name")
+  description  String?
+  approvalRule StageApprovalRule               @default(ANY_ONE) @map("approval_rule")
+  isActive     Boolean                         @default(true) @map("is_active")
+  createdAt    DateTime                        @default(now()) @map("created_at")
+  updatedAt    DateTime                        @updatedAt @map("updated_at")
+
+  template     ApprovalTemplate                @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  approvers    ApprovalTemplateStageApprover[]
+
+  @@unique([templateId, stageOrder])
+  @@index([templateId, isActive])
+  @@map("approval_template_stages")
+}
+
+model ApprovalTemplateStageApprover {
+  id              String                @id @default(cuid())
+  templateStageId String                @map("template_stage_id")
+  userId          String                @map("user_id")
+  isRequired      Boolean               @default(true) @map("is_required")
+  createdAt       DateTime              @default(now()) @map("created_at")
+
+  templateStage   ApprovalTemplateStage @relation(fields: [templateStageId], references: [id], onDelete: Cascade)
+  user            User                  @relation("ApprovalTemplateStageUser", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([templateStageId, userId])
+  @@index([userId])
+  @@map("approval_template_stage_approvers")
+}
+
+model ApprovalWorkflow {
+  id                   String                  @id @default(cuid())
+  workflowNumber       String                  @unique @map("workflow_number")
+  templateId           String?                 @map("template_id")
+  templateNameSnapshot String                  @map("template_name_snapshot")
+  moduleKey            String                  @map("module_key")
+  operationKey         String                  @map("operation_key")
+  recordId             String                  @map("record_id")
+  recordReference      String                  @map("record_reference")
+  recordTitle          String?                 @map("record_title")
+  recordLinkUrl        String?                 @map("record_link_url")
+  jobId                String?                 @map("job_id")
+  cycleNumber          Int                     @default(1) @map("cycle_number")
+  currentStageOrder    Int                     @default(1) @map("current_stage_order")
+  totalStages          Int                     @default(1) @map("total_stages")
+  status               ApprovalWorkflowStatus  @default(IN_PROGRESS)
+  submittedById        String?                 @map("submitted_by_id")
+  submittedAt          DateTime                @default(now()) @map("submitted_at")
+  completedAt          DateTime?               @map("completed_at")
+  rejectedById         String?                 @map("rejected_by_id")
+  rejectedAt           DateTime?               @map("rejected_at")
+  rejectionReason      String?                 @map("rejection_reason")
+  createdAt            DateTime                @default(now()) @map("created_at")
+  updatedAt            DateTime                @updatedAt @map("updated_at")
+
+  template             ApprovalTemplate?       @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  job                  Job?                    @relation("ApprovalWorkflowJob", fields: [jobId], references: [id], onDelete: SetNull)
+  submittedBy          User?                   @relation("ApprovalWorkflowSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
+  rejectedBy           User?                   @relation("ApprovalWorkflowRejectedBy", fields: [rejectedById], references: [id], onDelete: SetNull)
+  stages               ApprovalWorkflowStage[]
+  histories            ApprovalActionHistory[]
+  notifications        Notification[]
+
+  @@unique([moduleKey, operationKey, recordId, cycleNumber])
+  @@index([status, createdAt])
+  @@index([moduleKey, operationKey, status])
+  @@index([recordId])
+  @@index([jobId])
+  @@index([submittedById])
+  @@map("approval_workflows")
+}
+
+model ApprovalWorkflowStage {
+  id               String                      @id @default(cuid())
+  workflowId       String                      @map("workflow_id")
+  stageOrder       Int                         @map("stage_order")
+  stageName        String                      @map("stage_name")
+  description      String?
+  approvalRule     StageApprovalRule           @default(ANY_ONE) @map("approval_rule")
+  status           ApprovalStageInstanceStatus @default(WAITING)
+  activatedAt      DateTime?                   @map("activated_at")
+  completedAt      DateTime?                   @map("completed_at")
+  decidedBySummary String?                     @map("decided_by_summary")
+  createdAt        DateTime                    @default(now()) @map("created_at")
+  updatedAt        DateTime                    @updatedAt @map("updated_at")
+
+  workflow         ApprovalWorkflow            @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  approvers        ApprovalWorkflowApprover[]
+  histories        ApprovalActionHistory[]
+
+  @@unique([workflowId, stageOrder])
+  @@index([workflowId, status])
+  @@map("approval_workflow_stages")
+}
+
+model ApprovalWorkflowApprover {
+  id                String                @id @default(cuid())
+  workflowStageId   String                @map("workflow_stage_id")
+  userId            String                @map("user_id")
+  userNameSnapshot  String                @map("user_name_snapshot")
+  userEmailSnapshot String?               @map("user_email_snapshot")
+  hasApproved       Boolean               @default(false) @map("has_approved")
+  hasRejected       Boolean               @default(false) @map("has_rejected")
+  decision          String?               // "APPROVED" | "REJECTED"
+  comment           String?
+  decidedAt         DateTime?             @map("decided_at")
+  createdAt         DateTime              @default(now()) @map("created_at")
+  updatedAt         DateTime              @updatedAt @map("updated_at")
+
+  workflowStage     ApprovalWorkflowStage @relation(fields: [workflowStageId], references: [id], onDelete: Cascade)
+  user              User                  @relation("ApprovalWorkflowApproverUser", fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([workflowStageId, userId])
+  @@index([userId, hasApproved, hasRejected])
+  @@map("approval_workflow_approvers")
+}
+
+model ApprovalActionHistory {
+  id                String                 @id @default(cuid())
+  workflowId        String                 @map("workflow_id")
+  workflowStageId   String?                @map("workflow_stage_id")
+  stageOrder        Int?                   @map("stage_order")
+  stageName         String?                @map("stage_name")
+  actorUserId       String?                @map("actor_user_id")
+  actorNameSnapshot String                 @map("actor_name_snapshot")
+  action            String                 // "WORKFLOW_SUBMITTED" | "STAGE_PARTIAL_APPROVER_SIGNED" | "STAGE_APPROVED" | "STAGE_REJECTED" | "COMMENT_ADDED" | "WORKFLOW_COMPLETED" | "RESUBMITTED" | "CANCELLED"
+  comment           String?
+  previousStatus    String                 @map("previous_status")
+  newStatus         String                 @map("new_status")
+  createdAt         DateTime               @default(now()) @map("created_at")
+
+  workflow          ApprovalWorkflow       @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  workflowStage     ApprovalWorkflowStage? @relation(fields: [workflowStageId], references: [id], onDelete: SetNull)
+  actorUser         User?                  @relation("ApprovalActionHistoryActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([workflowId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@map("approval_action_histories")
+}
+
+
 

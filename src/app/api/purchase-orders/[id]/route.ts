@@ -9,6 +9,7 @@ import { cleanupOrphanedStorageFiles, PURCHASE_ORDERS_BUCKET } from "@/lib/supab
 import { poCreateSchema } from "@/lib/validations/purchase-order";
 import { computePurchaseOrderFinancials, isJobEligibleForPo } from "@/lib/po-financial";
 import { serializePurchaseOrder, validatePoItemsAndBudget } from "@/lib/po-helpers";
+import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
 
 const PO_DETAIL_INCLUDE = {
   job: {
@@ -121,9 +122,22 @@ export async function GET(
     );
     const mask = !canViewFinancials && po.createdById !== session.userId;
 
+    const dynWf = await (db.approvalWorkflow as any).findFirst({
+      where: {
+        moduleKey: "purchaseOrders",
+        operationKey: "PO_APPROVAL",
+        recordId: po.id,
+      },
+      orderBy: { cycleNumber: "desc" },
+      include: WORKFLOW_DETAIL_INCLUDE,
+    });
+
     return NextResponse.json({
       success: true,
-      data: serializePurchaseOrder(po, mask),
+      data: {
+        ...serializePurchaseOrder(po, mask),
+        dynamicApprovalWorkflow: dynWf ? serializeApprovalWorkflow(dynWf) : null,
+      },
     });
   } catch (err: any) {
     console.error(`GET /api/purchase-orders/${id} error:`, err);

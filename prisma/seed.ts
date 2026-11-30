@@ -185,6 +185,205 @@ async function main() {
   });
   console.log("✅ Supplier Payment default settings seeded");
 
+  // 7. Default Configurable Multi-Stage Job Approval Workflows (2, 3, 4 Stages)
+  const existingWorkflowsCount = await prisma.jobApprovalWorkflow.count();
+  if (existingWorkflowsCount === 0) {
+    await prisma.jobApprovalWorkflow.create({
+      data: {
+        id: "wf-2stage-standard",
+        name: "Standard 2-Stage Job Approval",
+        description: "Default two-stage operational and management quotation sign-off.",
+        stageCount: 2,
+        isDefault: true,
+        isActive: true,
+        createdById: adminUser.id,
+        updatedById: adminUser.id,
+        stages: {
+          create: [
+            { stageNumber: 1, stageName: "Initial Job Review", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 2, stageName: "Management Approval", assignedApproverId: adminUser.id, isRequired: true },
+          ],
+        },
+      },
+    });
+    await prisma.jobApprovalWorkflow.create({
+      data: {
+        id: "wf-3stage-finance",
+        name: "3-Stage Technical, Finance & Executive Approval",
+        description: "Three-stage sign-off for high-value quotations requiring finance audit.",
+        stageCount: 3,
+        isDefault: false,
+        isActive: true,
+        createdById: adminUser.id,
+        updatedById: adminUser.id,
+        stages: {
+          create: [
+            { stageNumber: 1, stageName: "Initial Job Review", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 2, stageName: "Finance Verification", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 3, stageName: "Final Executive Sign-Off", assignedApproverId: adminUser.id, isRequired: true },
+          ],
+        },
+      },
+    });
+    await prisma.jobApprovalWorkflow.create({
+      data: {
+        id: "wf-4stage-enterprise",
+        name: "4-Stage Enterprise Governance Workflow",
+        description: "Full four-stage engineering, commercial, finance, and director sign-off.",
+        stageCount: 4,
+        isDefault: false,
+        isActive: true,
+        createdById: adminUser.id,
+        updatedById: adminUser.id,
+        stages: {
+          create: [
+            { stageNumber: 1, stageName: "Engineering / Scope Review", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 2, stageName: "Operations Verification", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 3, stageName: "Finance Cost Check", assignedApproverId: adminUser.id, isRequired: true },
+            { stageNumber: 4, stageName: "Director Final Approval", assignedApproverId: adminUser.id, isRequired: true },
+          ],
+        },
+      },
+    });
+    console.log("✅ Multi-Stage Job Approval workflows (2, 3, 4 stages) seeded");
+  }
+
+  // 8. Default Dynamic Approval Templates across ERP Sections
+  const existingDynamicCount = await prisma.approvalTemplate.count();
+  if (existingDynamicCount === 0) {
+    const starterTemplates = [
+      {
+        id: "tpl-job-approval-default",
+        name: "Job Quotation & Budget Approval",
+        moduleKey: "jobs",
+        operationKey: "JOB_APPROVAL",
+        description: "Multi-stage approval before a Job becomes Approved/Active for POs and Invoices.",
+        isDefault: true,
+        isActive: true,
+        requireApproval: true,
+        stages: [
+          { stageOrder: 1, stageName: "Initial Job Review", description: "Verify job scope, client info, and BOQ structure" },
+          { stageOrder: 2, stageName: "Cost & Budget Verification", description: "Audit category subtotals, margins, and taxes" },
+          { stageOrder: 3, stageName: "Final Management Approval", description: "Authorize Job for execution and billing" },
+        ],
+      },
+      {
+        id: "tpl-po-approval-default",
+        name: "Purchase Order Approval",
+        moduleKey: "purchaseOrders",
+        operationKey: "PO_APPROVAL",
+        description: "Sequential procurement sign-off for submitted Supplier Purchase Orders.",
+        isDefault: true,
+        isActive: true,
+        requireApproval: true,
+        stages: [
+          { stageOrder: 1, stageName: "Procurement Verification", description: "Check supplier quote and budgeted job item balance" },
+          { stageOrder: 2, stageName: "Management PO Authorization", description: "Final authorization prior to PO issuance" },
+        ],
+      },
+      {
+        id: "tpl-additional-cost-default",
+        name: "Additional Cost Overrun Approval",
+        moduleKey: "additionalApprovals",
+        operationKey: "ADDITIONAL_COST_APPROVAL",
+        description: "Multi-stage authorization for IOU settlement expenses exceeding approved IOU caps.",
+        isDefault: true,
+        isActive: true,
+        requireApproval: true,
+        stages: [
+          { stageOrder: 1, stageName: "Operations Overrun Check", description: "Review justification and receipt proof" },
+          { stageOrder: 2, stageName: "Finance Overrun Sign-Off", description: "Authorize excess spend impact cleanly" },
+        ],
+      },
+      {
+        id: "tpl-iou-approval-configurable",
+        name: "IOU Advance Approval (Optional Multi-Stage)",
+        moduleKey: "ious",
+        operationKey: "IOU_APPROVAL",
+        description: "Enable requireApproval to route IOU advance requests through custom stages.",
+        isDefault: true,
+        isActive: false,
+        requireApproval: false,
+        stages: [
+          { stageOrder: 1, stageName: "Project Supervisor Check", description: "Confirm field material requirement" },
+          { stageOrder: 2, stageName: "Cash Release Approval", description: "Authorize cash advance limit" },
+        ],
+      },
+      {
+        id: "tpl-iou-settlement-configurable",
+        name: "IOU Settlement Approval (Optional Multi-Stage)",
+        moduleKey: "iouSettlements",
+        operationKey: "IOU_SETTLEMENT_APPROVAL",
+        description: "Enable to require multi-stage sign-off before settlement expenses post to P&L.",
+        isDefault: true,
+        isActive: false,
+        requireApproval: false,
+        stages: [
+          { stageOrder: 1, stageName: "Receipt & Bill Verification", description: "Match physical receipts against lines" },
+          { stageOrder: 2, stageName: "Finance Posting Approval", description: "Post verified expenses into Job P&L" },
+        ],
+      },
+      {
+        id: "tpl-supplier-invoice-configurable",
+        name: "Supplier Invoice Verification (Optional Gate)",
+        moduleKey: "supplierInvoices",
+        operationKey: "SUPPLIER_INVOICE_APPROVAL",
+        description: "Optional verification workflow for recorded supplier invoices.",
+        isDefault: true,
+        isActive: false,
+        requireApproval: false,
+        stages: [
+          { stageOrder: 1, stageName: "PO & Delivery Match", description: "Verify billed quantities and unit prices" },
+          { stageOrder: 2, stageName: "Accounts Payable Approval", description: "Approve supplier liability for payment" },
+        ],
+      },
+      {
+        id: "tpl-supplier-payment-configurable",
+        name: "Supplier Payment Authorization (Optional Gate)",
+        moduleKey: "supplierPayments",
+        operationKey: "SUPPLIER_PAYMENT_APPROVAL",
+        description: "Optional multi-stage treasury release workflow for supplier disbursements.",
+        isDefault: true,
+        isActive: false,
+        requireApproval: false,
+        stages: [
+          { stageOrder: 1, stageName: "Finance Voucher Check", description: "Verify invoice balance and cheque/transfer ref" },
+          { stageOrder: 2, stageName: "Treasury Release", description: "Authorize outbound supplier payment" },
+        ],
+      },
+    ];
+
+    for (const tpl of starterTemplates) {
+      await prisma.approvalTemplate.create({
+        data: {
+          id: tpl.id,
+          name: tpl.name,
+          moduleKey: tpl.moduleKey,
+          operationKey: tpl.operationKey,
+          description: tpl.description,
+          isDefault: tpl.isDefault,
+          isActive: tpl.isActive,
+          requireApproval: tpl.requireApproval,
+          createdById: adminUser.id,
+          updatedById: adminUser.id,
+          stages: {
+            create: tpl.stages.map((st) => ({
+              stageOrder: st.stageOrder,
+              stageName: st.stageName,
+              description: st.description,
+              approvalRule: "ANY_ONE",
+              isActive: true,
+              approvers: {
+                create: [{ userId: adminUser.id, isRequired: true }],
+              },
+            })),
+          },
+        },
+      });
+    }
+    console.log("✅ Dynamic cross-module Approval Templates seeded");
+  }
+
   console.log("🎉 Seed finished successfully!");
 }
 

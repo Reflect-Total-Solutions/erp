@@ -3,11 +3,17 @@ import { prisma } from "@/lib/prisma";
 export type ERPModule =
   | "dashboard"
   | "jobs"
+  | "clientPos"
   | "suppliers"
   | "purchaseOrders"
   | "approvals"
+  | "approvalStages"
+  | "jobApprovals"
   | "supplierInvoices"
   | "supplierPayments"
+  | "ious"
+  | "iouSettlements"
+  | "additionalApprovals"
   | "invoices"
   | "profitLoss"
   | "accessControl"
@@ -35,6 +41,11 @@ export type ERPAction =
   | "moveToPending"
   | "cancel"
   | "reverse"
+  | "recordReturn"
+  | "recordReimbursement"
+  | "uploadAttachment"
+  | "downloadAttachment"
+  | "deleteAttachment"
   | "downloadReceipt"
   | "exportReports"
   | "viewOutstanding"
@@ -54,7 +65,17 @@ export type ERPAction =
   | "overrideJobBudget"
   | "manualEntry"
   | "manageDepartmentAllocation"
-  | "manageSettings";
+  | "manageSettings"
+  | "partiallyApprove"
+  | "configureStages"
+  | "assignApprovers"
+  | "approveAssignedStage"
+  | "rejectAssignedStage"
+  | "createTemplate"
+  | "editTemplate"
+  | "manageStages"
+  | "viewRequests"
+  | "manageWorkflows";
 
 // Backwards-compatible action alias
 export type Action = ERPAction;
@@ -167,9 +188,9 @@ export const PERMISSION_MODULES: ModuleDef[] = [
   },
   {
     key: "approvals",
-    name: "Approval Management",
+    name: "Cost Approval",
     category: "Operations",
-    description: "Management approval workflow for quotation budgets and project sign-offs.",
+    description: "Cost approval workflow for quotation budgets and project sign-offs.",
     actions: [
       { key: "view", label: "View Pending Jobs", description: "Review quotation jobs waiting for executive approval" },
       { key: "viewOwn", label: "View Own Job Approval Status", description: "Review approval status and decision history for own submitted jobs" },
@@ -269,6 +290,122 @@ export const PERMISSION_MODULES: ModuleDef[] = [
       { key: "delete", label: "Delete Invoices", description: "Cancel or move client invoices to Trash", isDangerous: true },
       { key: "download", label: "Download Invoice PDF", description: "Download official PDF copies of customer invoices" },
       { key: "export", label: "Export Billing Data", description: "Export client billing summaries to CSV" },
+    ],
+  },
+  {
+    key: "ious",
+    name: "IOU Management",
+    category: "Financials",
+    description: "Employee job cash advances (IOUs), approval/issuance workflow, cash returns, and reimbursements.",
+    actions: [
+      { key: "view", label: "View IOUs", description: "Access IOU Management module and view IOU records" },
+      { key: "viewOwn", label: "View Own IOUs", description: "View IOUs created by or assigned to the logged-in user" },
+      { key: "viewTeam", label: "View Team IOUs", description: "View IOUs belonging to team members and subordinates" },
+      { key: "viewAll", label: "View All IOUs", description: "View all IOUs across the entire organization" },
+      { key: "create", label: "Create IOUs", description: "Create new IOU advance requests linked to Jobs" },
+      { key: "edit", label: "Edit IOUs", description: "Modify Draft or Rejected IOU requests" },
+      { key: "delete", label: "Delete IOUs", description: "Move eligible Draft/Cancelled IOUs to Trash", isDangerous: true },
+      { key: "submit", label: "Submit IOUs", description: "Submit Draft IOUs for approval" },
+      { key: "approve", label: "Approve IOUs", description: "Approve submitted IOU requests and set approved amount", isDangerous: true },
+      { key: "reject", label: "Reject IOUs", description: "Reject submitted IOU requests with mandatory reason", isDangerous: true },
+      { key: "issue", label: "Issue IOU Funds", description: "Officially disburse/issue approved IOU funds to the employee", isDangerous: true },
+      { key: "cancel", label: "Cancel IOUs", description: "Cancel eligible IOUs with mandatory reason", isDangerous: true },
+      { key: "recordReturn", label: "Record Cash Return", description: "Record unused IOU cash returned by employees" },
+      { key: "recordReimbursement", label: "Record Reimbursement", description: "Authorize and pay employee reimbursements for excess expenses", isDangerous: true },
+      { key: "viewHistory", label: "View IOU Audit History", description: "Inspect IOU approval and audit history logs" },
+      { key: "export", label: "Export IOUs", description: "Export IOU registers to CSV" },
+    ],
+  },
+  {
+    key: "iouSettlements",
+    name: "IOU Settlement",
+    category: "Financials",
+    description: "Actual expense settlement against issued IOUs, component linking, unbudgeted items, and bill uploads.",
+    actions: [
+      { key: "view", label: "View IOU Settlements", description: "Access IOU Settlement module and inspect settlement records" },
+      { key: "viewOwn", label: "View Own Settlements", description: "View settlements created/submitted by or for the logged-in user" },
+      { key: "viewTeam", label: "View Team Settlements", description: "View settlements within the user's team scope" },
+      { key: "viewAll", label: "View All Settlements", description: "View all IOU settlements across the organization" },
+      { key: "create", label: "Create Settlements", description: "Create new IOU expense settlements against issued IOUs" },
+      { key: "edit", label: "Edit Settlements", description: "Modify Draft/Rejected settlements or request re-approval on Approved settlements" },
+      { key: "delete", label: "Delete Settlements", description: "Move Draft/Cancelled settlements to Trash", isDangerous: true },
+      { key: "submit", label: "Submit Settlements", description: "Submit Draft/Rejected settlements for approval" },
+      { key: "approve", label: "Approve Settlements", description: "Approve submitted IOU settlements and post expenses to Job P&L", isDangerous: true },
+      { key: "reject", label: "Reject Settlements", description: "Reject submitted IOU settlements with mandatory reason", isDangerous: true },
+      { key: "cancel", label: "Cancel Settlements", description: "Cancel or reverse settlements with mandatory reason", isDangerous: true },
+      { key: "uploadAttachment", label: "Upload Bills / Receipts", description: "Upload supporting bills and receipts to protected storage" },
+      { key: "downloadAttachment", label: "View / Download Bills", description: "Preview and download protected settlement bill attachments" },
+      { key: "deleteAttachment", label: "Delete Bills / Receipts", description: "Remove uploaded attachments from non-approved settlements", isDangerous: true },
+      { key: "viewHistory", label: "View Settlement Audit History", description: "Inspect settlement approval and modification audit logs" },
+      { key: "export", label: "Export Settlements", description: "Export IOU settlement schedules to CSV" },
+    ],
+  },
+  {
+    key: "clientPos",
+    name: "Client PO",
+    category: "Operations",
+    description: "Customer Purchase Orders received for approved jobs, document storage, and expiry tracking.",
+    actions: [
+      { key: "view", label: "View Client POs", description: "Access the Client PO module and view PO records" },
+      { key: "viewOwn", label: "View Own Client POs", description: "View Client POs created by or belonging to own jobs" },
+      { key: "viewTeam", label: "View Team Client POs", description: "View Client POs within team scope" },
+      { key: "viewAll", label: "View All Client POs", description: "View all Client POs across the organization" },
+      { key: "create", label: "Create Client POs", description: "Upload original Client PO documents and register PO values" },
+      { key: "edit", label: "Edit Client POs", description: "Update Client PO details and expiry dates" },
+      { key: "cancel", label: "Cancel / Archive Client POs", description: "Cancel active Client PO records with reason", isDangerous: true },
+      { key: "delete", label: "Delete Client POs", description: "Soft-delete Client PO records", isDangerous: true },
+      { key: "downloadAttachment", label: "View / Download PO Documents", description: "Preview and download stored original Client PO files" },
+      { key: "viewHistory", label: "View Client PO History", description: "Inspect Client PO creation and edit audit logs" },
+    ],
+  },
+  {
+    key: "additionalApprovals",
+    name: "Additional Approval",
+    category: "Finance",
+    description: "Approval queue for IOU settlement expenses exceeding approved IOU component allocations.",
+    actions: [
+      { key: "view", label: "View Additional Approvals", description: "Access Additional Approval overrun requests" },
+      { key: "viewOwn", label: "View Own Overrun Requests", description: "View additional cost requests arising from own settlements" },
+      { key: "viewTeam", label: "View Team Overrun Requests", description: "View team additional cost approval requests" },
+      { key: "viewAll", label: "View All Overrun Requests", description: "View all additional cost approval requests across the company" },
+      { key: "approve", label: "Approve Overrun Costs", description: "Fully approve additional cost overruns", isDangerous: true },
+      { key: "partiallyApprove", label: "Partially Approve Overruns", description: "Approve a partial additional amount and reject the remainder", isDangerous: true },
+      { key: "reject", label: "Reject Overrun Costs", description: "Reject additional cost overrun requests with mandatory reason", isDangerous: true },
+      { key: "cancel", label: "Cancel Overrun Requests", description: "Cancel pending additional approval records", isDangerous: true },
+      { key: "viewHistory", label: "View Overrun Audit History", description: "Inspect overrun approval decisions and history" },
+      { key: "export", label: "Export Overrun Reports", description: "Export Additional Approval summaries" },
+    ],
+  },
+  {
+    key: "jobApprovals",
+    name: "Job Approval Workflows",
+    category: "Administration",
+    description: "Configurable multi-stage (2, 3, or 4 stage) Job approval routing, stage approver assignments, and stage actions.",
+    actions: [
+      { key: "view", label: "View Job Approval Progress", description: "Inspect multi-stage Job approval timelines and workflow rules" },
+      { key: "configureStages", label: "Configure Approval Workflows", description: "Create and edit 2, 3, or 4 stage Job approval templates", isDangerous: true },
+      { key: "assignApprovers", label: "Assign Stage Approvers", description: "Assign primary and substitute approvers to Job stages", isDangerous: true },
+      { key: "approveAssignedStage", label: "Approve Assigned Job Stage", description: "Approve a Job stage where user is assigned as primary or substitute approver" },
+      { key: "rejectAssignedStage", label: "Reject Assigned Job Stage", description: "Reject a Job stage where user is assigned with mandatory reason" },
+      { key: "viewHistory", label: "View Stage Approval History", description: "View all sequential approval cycles and stage decisions" },
+    ],
+  },
+  {
+    key: "approvalStages",
+    name: "Approval Stages",
+    category: "Administration",
+    description: "Centralized dynamic approval template builder (unlimited stages), multi-approver rules, and cross-module approval routing.",
+    actions: [
+      { key: "view", label: "View Approval Templates", description: "Access Approval Stages configuration and view workflow templates" },
+      { key: "createTemplate", label: "Create Approval Templates", description: "Create reusable multi-stage approval templates for ERP modules", isDangerous: true },
+      { key: "editTemplate", label: "Edit Approval Templates", description: "Modify template properties and stage rules for future workflows", isDangerous: true },
+      { key: "manageStages", label: "Manage Approval Stages", description: "Add, remove, reorder, and activate/deactivate template stages", isDangerous: true },
+      { key: "assignApprovers", label: "Assign Stage Approvers", description: "Assign one or multiple ERP users to approval stages", isDangerous: true },
+      { key: "viewRequests", label: "View All Approval Requests", description: "Inspect cross-module approval workflows in the Approval Center" },
+      { key: "approveAssignedStage", label: "Approve Assigned Stage", description: "Approve an active stage where user is an assigned approver" },
+      { key: "rejectAssignedStage", label: "Reject Assigned Stage", description: "Reject an active stage where user is an assigned approver with mandatory reason" },
+      { key: "viewHistory", label: "View Approval History", description: "Inspect historical stage decisions, comments, and workflow audit trails" },
+      { key: "manageWorkflows", label: "Manage Workflows", description: "Activate/deactivate templates and trigger controlled resubmissions", isDangerous: true },
     ],
   },
 ];
@@ -413,6 +550,86 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, PermissionsPolicy> = {
       view: true,
       export: true,
     },
+    ious: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: true,
+      create: true,
+      edit: true,
+      delete: true,
+      submit: true,
+      approve: true,
+      reject: true,
+      issue: true,
+      cancel: true,
+      recordReturn: true,
+      recordReimbursement: true,
+      viewHistory: true,
+      export: true,
+    },
+    iouSettlements: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: true,
+      create: true,
+      edit: true,
+      delete: true,
+      submit: true,
+      approve: true,
+      reject: true,
+      cancel: true,
+      uploadAttachment: true,
+      downloadAttachment: true,
+      deleteAttachment: true,
+      viewHistory: true,
+      export: true,
+    },
+    clientPos: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: true,
+      create: true,
+      edit: true,
+      cancel: true,
+      delete: true,
+      downloadAttachment: true,
+      viewHistory: true,
+    },
+    additionalApprovals: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: true,
+      approve: true,
+      partiallyApprove: true,
+      reject: true,
+      cancel: true,
+      viewHistory: true,
+      export: true,
+    },
+    jobApprovals: {
+      view: true,
+      configureStages: true,
+      assignApprovers: true,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+    },
+    approvalStages: {
+      view: true,
+      createTemplate: true,
+      editTemplate: true,
+      manageStages: true,
+      assignApprovers: true,
+      viewRequests: true,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+      manageWorkflows: true,
+    },
   },
   supervisor: {
     dashboard: { view: true, viewOwn: true, viewTeam: true, viewAll: false, viewFinancials: true, export: true },
@@ -548,6 +765,86 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, PermissionsPolicy> = {
       view: true,
       export: false,
     },
+    ious: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: false,
+      create: true,
+      edit: true,
+      delete: false,
+      submit: true,
+      approve: true,
+      reject: true,
+      issue: true,
+      cancel: false,
+      recordReturn: true,
+      recordReimbursement: true,
+      viewHistory: true,
+      export: true,
+    },
+    iouSettlements: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: false,
+      create: true,
+      edit: true,
+      delete: false,
+      submit: true,
+      approve: true,
+      reject: true,
+      cancel: false,
+      uploadAttachment: true,
+      downloadAttachment: true,
+      deleteAttachment: true,
+      viewHistory: true,
+      export: true,
+    },
+    clientPos: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: false,
+      create: true,
+      edit: true,
+      cancel: false,
+      delete: false,
+      downloadAttachment: true,
+      viewHistory: true,
+    },
+    additionalApprovals: {
+      view: true,
+      viewOwn: true,
+      viewTeam: true,
+      viewAll: false,
+      approve: true,
+      partiallyApprove: true,
+      reject: true,
+      cancel: false,
+      viewHistory: true,
+      export: true,
+    },
+    jobApprovals: {
+      view: true,
+      configureStages: false,
+      assignApprovers: false,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+    },
+    approvalStages: {
+      view: true,
+      createTemplate: false,
+      editTemplate: false,
+      manageStages: false,
+      assignApprovers: false,
+      viewRequests: false,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+      manageWorkflows: false,
+    },
   },
   employee: {
     dashboard: { view: true, viewOwn: true, viewTeam: false, viewAll: false, viewFinancials: false, export: false },
@@ -682,6 +979,86 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, PermissionsPolicy> = {
     auditController: {
       view: false,
       export: false,
+    },
+    ious: {
+      view: true,
+      viewOwn: true,
+      viewTeam: false,
+      viewAll: false,
+      create: true,
+      edit: true,
+      delete: false,
+      submit: true,
+      approve: false,
+      reject: false,
+      issue: false,
+      cancel: false,
+      recordReturn: false,
+      recordReimbursement: false,
+      viewHistory: true,
+      export: false,
+    },
+    iouSettlements: {
+      view: true,
+      viewOwn: true,
+      viewTeam: false,
+      viewAll: false,
+      create: true,
+      edit: true,
+      delete: false,
+      submit: true,
+      approve: false,
+      reject: false,
+      cancel: false,
+      uploadAttachment: true,
+      downloadAttachment: true,
+      deleteAttachment: true,
+      viewHistory: true,
+      export: false,
+    },
+    clientPos: {
+      view: true,
+      viewOwn: true,
+      viewTeam: false,
+      viewAll: false,
+      create: false,
+      edit: false,
+      cancel: false,
+      delete: false,
+      downloadAttachment: true,
+      viewHistory: false,
+    },
+    additionalApprovals: {
+      view: true,
+      viewOwn: true,
+      viewTeam: false,
+      viewAll: false,
+      approve: false,
+      partiallyApprove: false,
+      reject: false,
+      cancel: false,
+      viewHistory: true,
+      export: false,
+    },
+    jobApprovals: {
+      view: true,
+      configureStages: false,
+      assignApprovers: false,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+    },
+    approvalStages: {
+      view: false,
+      createTemplate: false,
+      editTemplate: false,
+      manageStages: false,
+      assignApprovers: false,
+      viewRequests: false,
+      approveAssignedStage: true,
+      rejectAssignedStage: true,
+      viewHistory: true,
+      manageWorkflows: false,
     },
   },
 };

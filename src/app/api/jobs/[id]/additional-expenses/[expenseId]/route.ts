@@ -368,6 +368,38 @@ export async function PATCH(
           { status: 409 }
         );
       }
+
+      if ((db as any).iouSettlementExpenseItem) {
+        const iouMatch = await (db as any).iouSettlementExpenseItem.findFirst({
+          where: {
+            jobId: id,
+            deletedAt: null,
+            status: "ACTIVE",
+            receiptNumber: { equals: nextPaymentRef, mode: "insensitive" },
+            settlement: {
+              deletedAt: null,
+              status: { in: ["SUBMITTED", "APPROVED"] },
+            },
+          },
+          select: {
+            id: true,
+            amount: true,
+            settlement: { select: { settlementNumber: true } },
+          },
+        });
+        if (iouMatch && roundFinancial(iouMatch.amount, 2).eq(nextAmountDec)) {
+          return NextResponse.json(
+            {
+              success: false,
+              doubleCountBlocked: true,
+              error: `Reference "${nextPaymentRef}" (LKR ${nextAmountDec.toFixed(
+                2
+              )}) is already recorded under IOU Settlement ${iouMatch.settlement?.settlementNumber || ""}. Update blocked to prevent double counting.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
     }
 
     if (nextSupplierId && !confirmNotDuplicateInvoice) {

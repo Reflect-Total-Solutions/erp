@@ -6,6 +6,14 @@ import { jobCreateSchema } from "@/lib/validations/job";
 import { logAuditEvent } from "@/lib/audit";
 import { checkSessionPermission } from "@/lib/permissions";
 import { buildRecordVisibilityFilter } from "@/lib/data-visibility";
+import {
+  initializeJobApprovalCycleTx,
+  serializeJobApprovalStageInstance,
+} from "@/lib/job-approval-helpers";
+import {
+  startApprovalWorkflowTx,
+  serializeApprovalWorkflow,
+} from "@/lib/approval-engine";
 
 // GET /api/jobs
 // Query params: ?status=active|trash|all&search=term&page=1&limit=50
@@ -127,6 +135,17 @@ export async function GET(req: NextRequest) {
             orderBy: { createdAt: "desc" },
             include: { user: { select: { id: true, name: true, email: true } } },
           },
+          approvalWorkflow: {
+            select: { id: true, name: true, stageCount: true },
+          },
+          approvalStageInstances: {
+            orderBy: [{ cycleNumber: "asc" }, { stageNumber: "asc" }],
+            include: {
+              assignedApprover: { select: { id: true, name: true } },
+              substituteApprover: { select: { id: true, name: true } },
+              actualReviewer: { select: { id: true, name: true } },
+            },
+          },
           invoice: true,
           supplierInvoices: {
             where: { deletedAt: null },
@@ -191,6 +210,12 @@ export async function GET(req: NextRequest) {
         description: j.description || "",
         remarks: j.remarks || "",
         status: j.status,
+        approvalWorkflowId: j.approvalWorkflowId || null,
+        currentApprovalStage: j.currentApprovalStage || 1,
+        approvalWorkflow: j.approvalWorkflow || null,
+        approvalStageInstances: (j.approvalStageInstances || []).map(
+          serializeJobApprovalStageInstance
+        ),
         supplierIds: j.supplierIds || [],
         totalCost: j.totalCost || 0,
         grandTotal: j.grandTotal || 0,
@@ -390,6 +415,8 @@ export async function POST(req: NextRequest) {
     supplierIds,
     totalCost,
     grandTotal,
+    approvalWorkflowId,
+    approvalTemplateId,
     documents,
     costCategories,
     costItems,
@@ -423,64 +450,105 @@ export async function POST(req: NextRequest) {
 
     const todayDate = date || new Date().toISOString().split("T")[0];
 
-    // Create the job record along with any initial documents
-    const newJob = await prisma.job.create({
-      data: {
-        name,
-        jobCode,
-        date: todayDate,
-        commencingDate: commencingDate || todayDate,
-        clientName: clientName || null,
-        handledBy: handledBy || null,
-        description: description || null,
-        remarks: remarks || null,
-        status: status === "DRAFT" ? "DRAFT" : "PENDING_APPROVAL",
-        submittedById: session.userId || null,
-        supplierIds: supplierIds || [],
-        totalCost: totalCost || 0,
-        grandTotal: grandTotal || 0,
-        documents: documents && documents.length > 0
-          ? {
-              create: documents.map((d) => ({
-                fileName: d.fileName,
-                customName: d.customName || d.fileName,
-                fileDate: d.fileDate || todayDate,
-                fileSize: d.fileSize || "100 KB",
-                fileType: d.fileType || d.fileName.split(".").pop()?.toLowerCase() || "",
-                fileUrl: d.fileUrl,
-                storagePath: d.storagePath,
-                status: d.status || "Processed",
-              })),
-            }
-          : undefined,
-        costSummary: costSummary
-          ? {
-              create: {
-                productionCost: costSummary.productionCost || 0,
-                runningCost: costSummary.runningCost || 0,
-                agencyOperationFee: costSummary.agencyOperationFee || 0,
-                agencyProductionFee: costSummary.agencyProductionFee || 0,
-                adminCharges: costSummary.adminCharges || 0,
-                monitoringCost: costSummary.monitoringCost || 0,
-                artworkCharges: costSummary.artworkCharges || 0,
-                contingencies: costSummary.contingencies || 0,
-                subTotal: costSummary.subTotal || 0,
-                totalBeforeTax: costSummary.totalBeforeTax || 0,
-                taxType: costSummary.taxType || "SSCL",
-                taxRate: costSummary.taxRate || 2.5,
-                taxAmount: costSummary.taxAmount || 0,
-                grandTotal: costSummary.grandTotal || 0,
-                rawSummaryData: (costSummary.rawSummaryData as Prisma.InputJsonValue) ?? Prisma.DbNull,
-              },
-            }
-          : undefined,
-      },
-      include: {
-        documents: true,
-        costCategories: { include: { items: true } },
-        costItems: true,
-        costSummary: true,
-      },
+    // Create the job record along with any initial documents and initial multi-stage workflow cycle
+    const newJob = await prisma.$transaction(async (tx) => {
+      const created = await tx.job.create({
+        data: {
+          name,
+          jobCode,
+          date: todayDate,
+          commencingDate: commencingDate || todayDate,
+          clientName: clientName || null,
+          handledBy: handledBy || null,
+          description: description || null,
+          remarks: remarks || null,
+          status: status === "DRAFT" ? "DRAFT" : "PENDING_APPROVAL",
+          approvalWorkflowId: approvalWorkflowId || null,
+          submittedById: session.userId || null,
+          supplierIds: supplierIds || [],
+          totalCost: totalCost || 0,
+          grandTotal: grandTotal || 0,
+          documents: documents && documents.length > 0
+            ? {
+                create: documents.map((d) => ({
+                  fileName: d.fileName,
+                  customName: d.customName || d.fileName,
+                  fileDate: d.fileDate || todayDate,
+                  fileSize: d.fileSize || "100 KB",
+                  fileType: d.fileType || d.fileName.split(".").pop()?.toLowerCase() || "",
+                  fileUrl: d.fileUrl,
+                  storagePath: d.storagePath,
+                  status: d.status || "Processed",
+                })),
+              }
+            : undefined,
+          costSummary: costSummary
+            ? {
+                create: {
+                  productionCost: costSummary.productionCost || 0,
+                  runningCost: costSummary.runningCost || 0,
+                  agencyOperationFee: costSummary.agencyOperationFee || 0,
+                  agencyProductionFee: costSummary.agencyProductionFee || 0,
+                  adminCharges: costSummary.adminCharges || 0,
+                  monitoringCost: costSummary.monitoringCost || 0,
+                  artworkCharges: costSummary.artworkCharges || 0,
+                  contingencies: costSummary.contingencies || 0,
+                  subTotal: costSummary.subTotal || 0,
+                  totalBeforeTax: costSummary.totalBeforeTax || 0,
+                  taxType: costSummary.taxType || "SSCL",
+                  taxRate: costSummary.taxRate || 2.5,
+                  taxAmount: costSummary.taxAmount || 0,
+                  grandTotal: costSummary.grandTotal || 0,
+                  rawSummaryData: (costSummary.rawSummaryData as Prisma.InputJsonValue) ?? Prisma.DbNull,
+                },
+              }
+            : undefined,
+        },
+        include: {
+          documents: true,
+          costCategories: { include: { items: true } },
+          costItems: true,
+          costSummary: true,
+        },
+      });
+
+      let dynamicWf: any = null;
+      if (created.status === "PENDING_APPROVAL") {
+        dynamicWf = await startApprovalWorkflowTx(tx, {
+          moduleKey: "jobs",
+          operationKey: "JOB_APPROVAL",
+          recordId: created.id,
+          recordReference: created.jobCode || created.name,
+          recordTitle: created.name,
+          jobId: created.id,
+          submittedById: session.userId,
+          preferredTemplateId: approvalTemplateId || null,
+        });
+        if (!dynamicWf) {
+          await initializeJobApprovalCycleTx(tx, {
+            jobId: created.id,
+            preferredWorkflowId: approvalWorkflowId || null,
+          });
+        }
+      }
+
+      const freshJob = await tx.job.findUniqueOrThrow({
+        where: { id: created.id },
+        include: {
+          documents: true,
+          costCategories: { include: { items: true } },
+          costItems: true,
+          costSummary: true,
+          approvalWorkflow: { select: { id: true, name: true, stageCount: true } },
+          approvalStageInstances: {
+            orderBy: [{ cycleNumber: "asc" }, { stageNumber: "asc" }],
+          },
+        },
+      });
+      return {
+        ...freshJob,
+        dynamicApprovalWorkflow: dynamicWf ? serializeApprovalWorkflow(dynamicWf) : null,
+      };
     });
 
     // Audit log

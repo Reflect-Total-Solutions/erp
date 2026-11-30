@@ -7,6 +7,12 @@ import { logAuditEvent } from "@/lib/audit";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { poApprovalActionSchema } from "@/lib/validations/purchase-order";
 import { validatePoItemsAndBudget } from "@/lib/po-helpers";
+import {
+  WORKFLOW_DETAIL_INCLUDE,
+  executeApprovalWorkflowActionTx,
+  serializeApprovalWorkflow,
+  startApprovalWorkflowTx,
+} from "@/lib/approval-engine";
 
 // POST /api/purchase-orders/[id]/approval
 // Actions: SUBMIT | APPROVE | REJECT | ISSUE | CANCEL | RETURN_TO_DRAFT
@@ -54,7 +60,12 @@ export async function POST(
     RETURN_TO_DRAFT: "edit",
   };
   const requiredPerm = permActionMap[action];
-  const hasPerm = await checkSessionPermission(session, "purchaseOrders", requiredPerm);
+  const hasPerm =
+    (await checkSessionPermission(session, "purchaseOrders", requiredPerm)) ||
+    (action === "APPROVE" &&
+      (await checkSessionPermission(session, "approvalStages", "approveAssignedStage"))) ||
+    (action === "REJECT" &&
+      (await checkSessionPermission(session, "approvalStages", "rejectAssignedStage")));
   if (!hasPerm) {
     return NextResponse.json(
       {
@@ -103,17 +114,43 @@ export async function POST(
         ? "cancel"
         : "view";
 
-    const scopeCheck = await canUserAccessRecord(
-      session,
-      "purchaseOrders",
-      po.createdById,
-      scopeAction
+    const activePoDynamicOutside =
+      action === "APPROVE" || action === "REJECT"
+        ? await (db.approvalWorkflow as any).findFirst({
+            where: {
+              moduleKey: "purchaseOrders",
+              operationKey: "PO_APPROVAL",
+              recordId: id,
+              status: "IN_PROGRESS",
+            },
+            orderBy: { cycleNumber: "desc" },
+            include: {
+              stages: {
+                where: { status: "PENDING" },
+                include: { approvers: true },
+              },
+            },
+          })
+        : null;
+    const isAssignedToActivePoStage = Boolean(
+      activePoDynamicOutside?.stages?.[0]?.approvers?.some(
+        (ap: any) => ap.userId === session.userId && !ap.hasApproved && !ap.hasRejected
+      )
     );
-    if (!scopeCheck.allowed) {
-      return NextResponse.json(
-        { success: false, error: scopeCheck.reason || "Forbidden: Outside your authorized scope." },
-        { status: 403 }
+
+    if (!isAssignedToActivePoStage) {
+      const scopeCheck = await canUserAccessRecord(
+        session,
+        "purchaseOrders",
+        po.createdById,
+        scopeAction
       );
+      if (!scopeCheck.allowed) {
+        return NextResponse.json(
+          { success: false, error: scopeCheck.reason || "Forbidden: Outside your authorized scope." },
+          { status: 403 }
+        );
+      }
     }
 
     const prevStatus = po.status;
@@ -234,12 +271,80 @@ export async function POST(
       extraData.cancellationReason = trimmedReason;
     }
 
-    const updatedPo = await db.$transaction(async (tx) => {
+    const txResult = await db.$transaction(async (tx) => {
+      let workflowOutcome: any = null;
+      let outcomeMessage = `Purchase Order ${po.poNumber} transitioned from ${prevStatus} to ${nextStatus}.`;
+      let finalNextStatus = nextStatus;
+      let finalNextApprovalStatus = nextApprovalStatus;
+      let finalHistoryAction: string = action;
+
+      if (action === "SUBMIT") {
+        workflowOutcome = await startApprovalWorkflowTx(tx, {
+          moduleKey: "purchaseOrders",
+          operationKey: "PO_APPROVAL",
+          recordId: id,
+          recordReference: po.poNumber,
+          recordTitle: po.job?.name ? `${po.job.jobCode || po.job.name}` : po.poNumber,
+          jobId: po.jobId,
+          submittedById: session.userId,
+          comment: trimmedNotes || trimmedReason || null,
+        });
+      } else if (action === "APPROVE" || action === "REJECT") {
+        const activeWf = await (tx.approvalWorkflow as any).findFirst({
+          where: {
+            moduleKey: "purchaseOrders",
+            operationKey: "PO_APPROVAL",
+            recordId: id,
+            status: "IN_PROGRESS",
+          },
+          orderBy: { cycleNumber: "desc" },
+        });
+        if (activeWf) {
+          const wfRes = await executeApprovalWorkflowActionTx(tx, {
+            workflowId: activeWf.id,
+            actorUserId: session.userId,
+            action,
+            comment: trimmedReason || trimmedNotes || null,
+            syncBusinessRecord: false,
+          });
+          workflowOutcome = wfRes.workflow;
+          outcomeMessage = wfRes.message;
+          if (!wfRes.workflowCompleted && !wfRes.rejected) {
+            finalNextStatus = "PENDING";
+            finalNextApprovalStatus = "PENDING";
+            finalHistoryAction = "STAGE_APPROVE";
+            delete extraData.approvedById;
+            delete extraData.approvedAt;
+          }
+        }
+      } else if (action === "RETURN_TO_DRAFT" || action === "CANCEL") {
+        const openWfs = await (tx.approvalWorkflow as any).findMany({
+          where: {
+            moduleKey: "purchaseOrders",
+            operationKey: "PO_APPROVAL",
+            recordId: id,
+            status: "IN_PROGRESS",
+          },
+          select: { id: true },
+        });
+        if (openWfs.length > 0) {
+          const openIds = openWfs.map((w: any) => w.id);
+          await (tx.approvalWorkflowStage as any).updateMany({
+            where: { workflowId: { in: openIds }, status: { in: ["WAITING", "PENDING"] } },
+            data: { status: "SUPERSEDED" },
+          });
+          await (tx.approvalWorkflow as any).updateMany({
+            where: { id: { in: openIds } },
+            data: { status: "CANCELLED" },
+          });
+        }
+      }
+
       const updated = await (tx.purchaseOrder as any).update({
         where: { id },
         data: {
-          status: nextStatus,
-          approvalStatus: nextApprovalStatus,
+          status: finalNextStatus,
+          approvalStatus: finalNextApprovalStatus,
           ...extraData,
           updatedById: session.userId,
         },
@@ -249,11 +354,11 @@ export async function POST(
         data: {
           purchaseOrderId: id,
           userId: session.userId,
-          action,
+          action: finalHistoryAction,
           previousStatus: prevStatus,
-          newStatus: nextStatus,
+          newStatus: finalNextStatus,
           reason: trimmedReason || null,
-          notes: trimmedNotes || null,
+          notes: trimmedNotes || (workflowOutcome ? outcomeMessage : null),
         },
       });
 
@@ -261,16 +366,28 @@ export async function POST(
         data: {
           purchaseOrderId: id,
           userId: session.userId,
-          action,
+          action: finalHistoryAction,
           reason: trimmedReason || null,
           previousData: { status: prevStatus, approvalStatus: po.approvalStatus },
-          newData: { status: nextStatus, approvalStatus: nextApprovalStatus },
+          newData: { status: finalNextStatus, approvalStatus: finalNextApprovalStatus },
         },
       });
 
       await recalculateJobFinances(po.jobId, tx);
 
-      return updated;
+      if (!workflowOutcome) {
+        workflowOutcome = await (tx.approvalWorkflow as any).findFirst({
+          where: {
+            moduleKey: "purchaseOrders",
+            operationKey: "PO_APPROVAL",
+            recordId: id,
+          },
+          orderBy: { cycleNumber: "desc" },
+          include: WORKFLOW_DETAIL_INCLUDE,
+        });
+      }
+
+      return { updated, workflowOutcome, outcomeMessage, finalNextStatus };
     });
 
     await logAuditEvent({
@@ -281,7 +398,7 @@ export async function POST(
       details: {
         poNumber: po.poNumber,
         previousStatus: prevStatus,
-        newStatus: nextStatus,
+        newStatus: txResult.finalNextStatus,
         reason: trimmedReason || null,
       },
       req,
@@ -289,14 +406,17 @@ export async function POST(
 
     return NextResponse.json({
       success: true,
-      message: `Purchase Order ${po.poNumber} transitioned from ${prevStatus} to ${nextStatus}.`,
-      data: updatedPo,
+      message: txResult.outcomeMessage,
+      data: txResult.updated,
+      dynamicApprovalWorkflow: txResult.workflowOutcome
+        ? serializeApprovalWorkflow(txResult.workflowOutcome)
+        : null,
     });
   } catch (err: any) {
     console.error(`POST /api/purchase-orders/${id}/approval error:`, err);
     return NextResponse.json(
       { success: false, error: err?.message || "Failed to process PO approval action." },
-      { status: 500 }
+      { status: err?.status || 500 }
     );
   }
 }

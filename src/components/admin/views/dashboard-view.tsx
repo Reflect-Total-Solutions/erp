@@ -103,6 +103,7 @@ export function DashboardView() {
       dashboardStats?.totalActualJobCosts ?? totalSupplierInvoiceAmount;
 
     const totalAdditionalExpenses = dashboardStats?.totalAdditionalExpenses ?? 0;
+    const totalIouExpenses = dashboardStats?.totalIouExpenses ?? 0;
 
     const totalApprovedJobValue =
       dashboardStats?.totalApprovedJobValue ??
@@ -131,6 +132,7 @@ export function DashboardView() {
       totalSupplierInvoices,
       totalSupplierInvoiceAmount,
       totalAdditionalExpenses,
+      totalIouExpenses,
       jobsWithSupplierInvoices,
       jobsWithoutSupplierInvoices,
       totalActualJobCosts,
@@ -436,9 +438,15 @@ export function DashboardView() {
                 >
                   {formatCurrency(stats.totalActualJobCosts, { showCurrencyPrefix: true })}
                 </span>
-                {stats.totalAdditionalExpenses > 0 && (
+                {(stats.totalAdditionalExpenses > 0 || stats.totalIouExpenses > 0) && (
                   <span className="text-[10px] text-slate-500 block mt-0.5 truncate">
-                    Incl. {formatCurrency(stats.totalAdditionalExpenses, { showCurrencyPrefix: true })} Add&apos;l
+                    {stats.totalAdditionalExpenses > 0
+                      ? `Incl. ${formatCurrency(stats.totalAdditionalExpenses, { showCurrencyPrefix: true })} Add'l`
+                      : ""}
+                    {stats.totalAdditionalExpenses > 0 && stats.totalIouExpenses > 0 ? " • " : ""}
+                    {stats.totalIouExpenses > 0
+                      ? `${formatCurrency(stats.totalIouExpenses, { showCurrencyPrefix: true })} IOU`
+                      : ""}
                   </span>
                 )}
               </>

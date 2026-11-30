@@ -33,8 +33,12 @@ import {
   CreditCard,
   BarChart3,
   Lock,
+  FileCheck,
+  GitBranch,
+  Wallet,
 } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
+import { ApprovalWorkflowTracker } from "@/components/admin/approvals/approval-workflow-tracker";
 import { StatusBadge } from "@/components/admin/ui/badge";
 import { Modal } from "@/components/admin/ui/modal";
 import { BulkInvoiceUploadModal } from "@/components/admin/modals/bulk-invoice-upload-modal";
@@ -85,6 +89,9 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
     updateInvoice,
     refreshJobs,
     can,
+    currentUserId,
+    activeUserId,
+    showToast,
   } = useAdminData();
 
   const job = getJobById(jobId);
@@ -101,7 +108,7 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
     useState<PreviewableAttachment | null>(null);
   const [supplierInvSearch, setSupplierInvSearch] = useState("");
 
-  // Active Tab: breakdown (Cost Budget), invoices, additional-expenses, profit-loss, payment-summary, excel, suppliers, purchase-orders
+  // Active Tab: breakdown (Cost Budget), invoices, additional-expenses, profit-loss, payment-summary, excel, suppliers, purchase-orders, client-pos, ious
   const [activeTab, setActiveTab] = useState<
     | "breakdown"
     | "invoices"
@@ -111,10 +118,14 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
     | "excel"
     | "suppliers"
     | "purchase-orders"
+    | "client-pos"
+    | "ious"
   >("breakdown");
 
   const canViewPos = can("purchaseOrders", "view");
   const canCreatePo = can("purchaseOrders", "create");
+  const canViewClientPos = can("clientPos", "view");
+  const canCreateClientPo = can("clientPos", "create");
   const canDownloadPoExcel =
     can("purchaseOrders", "downloadExcel") || can("purchaseOrders", "download");
 
@@ -130,7 +141,9 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
         tabParam === "payment-summary" ||
         tabParam === "excel" ||
         tabParam === "suppliers" ||
-        tabParam === "purchase-orders"
+        tabParam === "purchase-orders" ||
+        tabParam === "client-pos" ||
+        tabParam === "ious"
       ) {
         setActiveTab(tabParam);
       }
@@ -948,7 +961,10 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
                 })}
               </span>
               <span className="text-[10px] text-slate-400">
-                Supplier Invoices + Additional Exp.
+                Supplier Inv. + Add&apos;l Exp.
+                {(financialOverview.iouExpensesTotal || 0) > 0
+                  ? ` + IOU (${formatCurrency(financialOverview.iouExpensesTotal || 0)})`
+                  : ""}
               </span>
             </div>
 
@@ -1182,6 +1198,116 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
         </div>
       )}
 
+      {/* Centralized Dynamic Multi-Stage Approval Workflow */}
+      {(currentJob as any)?.dynamicApprovalWorkflow && (
+        <ApprovalWorkflowTracker
+          workflow={(currentJob as any).dynamicApprovalWorkflow}
+          currentUserId={activeUserId || currentUserId}
+          canApprovePerm={
+            can("approvalStages", "approveAssignedStage") ||
+            can("jobApprovals", "approveAssignedStage") ||
+            can("approvals", "approve")
+          }
+          canRejectPerm={
+            can("approvalStages", "rejectAssignedStage") ||
+            can("jobApprovals", "rejectAssignedStage") ||
+            can("approvals", "reject")
+          }
+          onActionCompleted={() => {
+            showToast(
+              "Job Approval Updated",
+              "Workflow stage decision recorded.",
+              "success"
+            );
+            void fetchFullJob();
+            void refreshJobs();
+          }}
+          showRecordLink={false}
+          title={`Job Approval — ${(currentJob as any).dynamicApprovalWorkflow.templateName}`}
+        />
+      )}
+
+      {/* Multi-Stage Job Approval Progress Tracker (Legacy Fallback) */}
+      {!(currentJob as any)?.dynamicApprovalWorkflow &&
+        (currentJob.approvalStageInstances || []).length > 0 &&
+        (() => {
+        const allStages = currentJob.approvalStageInstances || [];
+        const latestCycle = Math.max(...allStages.map((s) => s.cycleNumber));
+        const activeStages = allStages
+          .filter((s) => s.cycleNumber === latestCycle)
+          .sort((a, b) => a.stageNumber - b.stageNumber);
+        const currentPending = activeStages.find((s) => s.status === "PENDING");
+        return (
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                <GitBranch className="h-4 w-4 text-blue-600" />
+                <span>
+                  Job Approval Progress — {activeStages[0]?.workflowName || "Workflow"} ({activeStages.length} Stages • Cycle {latestCycle})
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {currentJob.additionalCostSummary && currentJob.additionalCostSummary.totalRequestsCount > 0 && (
+                  <Link
+                    href="/admin/additional-approvals"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    <AlertTriangle className="h-3 w-3 text-amber-600" />
+                    <span>
+                      Overruns: {currentJob.additionalCostSummary.pendingCount} Pending •{" "}
+                      {formatCurrency(currentJob.additionalCostSummary.approvedAdditionalAmount)} Approved
+                    </span>
+                  </Link>
+                )}
+                {currentPending && (
+                  <span className="px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-[11px] font-semibold text-blue-800">
+                    Current: Stage {currentPending.stageNumber} ({currentPending.stageName})
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {activeStages.map((st) => (
+                <div
+                  key={st.id}
+                  className={`p-3 rounded-xl border text-xs ${
+                    st.status === "APPROVED"
+                      ? "bg-emerald-50/70 border-emerald-200 text-emerald-950"
+                      : st.status === "PENDING"
+                      ? "bg-blue-50/70 border-blue-300 ring-1 ring-blue-200 text-slate-900"
+                      : st.status === "REJECTED"
+                      ? "bg-rose-50/70 border-rose-200 text-rose-950"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-bold">
+                    <span>
+                      {st.stageNumber}. {st.stageName}
+                    </span>
+                    <StatusBadge status={st.status} />
+                  </div>
+                  <div className="text-[11px] mt-1.5 opacity-85">
+                    Assigned: {st.assignedApproverName || "Any Permitted Approver"}
+                    {st.substituteApproverName ? ` (Sub: ${st.substituteApproverName})` : ""}
+                  </div>
+                  {st.actualReviewerName && (
+                    <div className="text-[10px] mt-0.5 font-mono opacity-80">
+                      Signed by {st.actualReviewerName}
+                      {st.decidedAt ? ` on ${new Date(st.decidedAt).toLocaleDateString()}` : ""}
+                    </div>
+                  )}
+                  {st.rejectionReason && (
+                    <div className="text-[10px] mt-1 text-rose-700 font-semibold">
+                      Reason: {st.rejectionReason}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Navigation Tabs */}
       <div className="border-b border-slate-200">
         <div className="flex gap-4 overflow-x-auto">
@@ -1293,6 +1419,36 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
             >
               <ShoppingCart className="h-3.5 w-3.5" />
               <span>Purchase Orders ({(currentJob.purchaseOrders || []).length})</span>
+            </button>
+          )}
+
+          {canViewClientPos && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("client-pos")}
+              className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                activeTab === "client-pos"
+                  ? "border-[#2563EB] text-[#2563EB]"
+                  : "border-transparent text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              <FileCheck className="h-3.5 w-3.5" />
+              <span>Client POs ({(currentJob.clientPos || []).length})</span>
+            </button>
+          )}
+
+          {(can("ious", "view") || can("iouSettlements", "view")) && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("ious")}
+              className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                activeTab === "ious"
+                  ? "border-[#2563EB] text-[#2563EB]"
+                  : "border-transparent text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              <Wallet className="h-3.5 w-3.5" />
+              <span>IOUs &amp; Settlements ({(currentJob.ious || []).length})</span>
             </button>
           )}
         </div>
@@ -2135,6 +2291,191 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
         />
       )}
 
+      {/* ================= TAB 6: IOUS & SETTLEMENTS ================= */}
+      {activeTab === "ious" && (can("ious", "view") || can("iouSettlements", "view")) && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Job IOUs &amp; Advance Settlements
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  IOU advances issued to staff for this Job. Only approved settlement expense lines contribute to Actual Job Cost.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {can("iouSettlements", "view") && (
+                  <Link
+                    href={`/admin/iou-settlements?jobId=${encodeURIComponent(currentJob.id)}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                  >
+                    <Receipt className="h-3.5 w-3.5" />
+                    <span>All Job Settlements</span>
+                  </Link>
+                )}
+                {can("ious", "create") && (
+                  <Link
+                    href={`/admin/ious?jobId=${encodeURIComponent(currentJob.id)}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 transition-colors"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Issue / Request IOU</span>
+                  </Link>
+                )}
+              </div>
+            </div>
+
+            {currentJob.iouSummary && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200/80">
+                  <span className="text-[11px] font-medium text-slate-500 block">
+                    Total Advances Issued
+                  </span>
+                  <span className="text-sm font-bold font-mono text-slate-900 block mt-0.5">
+                    {formatCurrency(currentJob.iouSummary.totalIssuedAmount, { showCurrencyPrefix: true })}
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {currentJob.iouSummary.totalIousCount} IOU record{currentJob.iouSummary.totalIousCount === 1 ? "" : "s"}
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-indigo-50/70 border border-indigo-200/80">
+                  <span className="text-[11px] font-medium text-indigo-700 block">
+                    Approved Settled Exp.
+                  </span>
+                  <span className="text-sm font-bold font-mono text-indigo-900 block mt-0.5">
+                    {formatCurrency(currentJob.iouSummary.totalSettledAmount, { showCurrencyPrefix: true })}
+                  </span>
+                  <span className="text-[10px] text-indigo-600">
+                    Recognized in Job P&amp;L
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200/80">
+                  <span className="text-[11px] font-medium text-emerald-700 block">
+                    Cash Returned
+                  </span>
+                  <span className="text-sm font-bold font-mono text-emerald-900 block mt-0.5">
+                    {formatCurrency(currentJob.iouSummary.totalReturnedAmount, { showCurrencyPrefix: true })}
+                  </span>
+                  <span className="text-[10px] text-emerald-600">
+                    Unspent cash refunded
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200/80">
+                  <span className="text-[11px] font-medium text-amber-800 block">
+                    Unaccounted Balance
+                  </span>
+                  <span className="text-sm font-bold font-mono text-amber-900 block mt-0.5">
+                    {formatCurrency(currentJob.iouSummary.remainingBalance, { showCurrencyPrefix: true })}
+                  </span>
+                  <span className="text-[10px] text-amber-700">
+                    Issued − Settled − Returned
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-rose-50/70 border border-rose-200/80">
+                  <span className="text-[11px] font-medium text-rose-700 block">
+                    Reimbursement Due
+                  </span>
+                  <span className="text-sm font-bold font-mono text-rose-900 block mt-0.5">
+                    {formatCurrency(currentJob.iouSummary.reimbursementDue, { showCurrencyPrefix: true })}
+                  </span>
+                  <span className="text-[10px] text-rose-600">
+                    Excess spent by staff
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="py-2.5 px-3 font-semibold">IOU #</th>
+                    <th className="py-2.5 px-3 font-semibold">Employee</th>
+                    <th className="py-2.5 px-3 font-semibold">Purpose</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Issued</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Settled (App.)</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Returned</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Remaining</th>
+                    <th className="py-2.5 px-3 font-semibold">Status</th>
+                    <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(currentJob.ious || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-8 text-center text-slate-400">
+                        No IOUs recorded for this Job yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    (currentJob.ious || []).map((iou) => {
+                      const settleEligible =
+                        iou.status === "ISSUED" ||
+                        iou.status === "PARTIALLY_SETTLED" ||
+                        iou.status === "AWAITING_REIMBURSEMENT";
+                      return (
+                        <tr key={iou.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                            <Link
+                              href={`/admin/ious/${iou.id}`}
+                              className="text-blue-600 hover:underline"
+                            >
+                              {iou.iouNumber}
+                            </Link>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700">
+                            {iou.requestedByName || "—"}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 max-w-[220px] truncate">
+                            {iou.purpose}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-slate-900 whitespace-nowrap">
+                            {formatCurrency(iou.amountIssued)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-indigo-700 whitespace-nowrap">
+                            {formatCurrency(iou.totalSettledAmount)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-emerald-700 whitespace-nowrap">
+                            {formatCurrency(iou.totalReturnedAmount)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
+                            {formatCurrency(iou.remainingBalance)}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <StatusBadge status={iou.status.toLowerCase()} />
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-2">
+                            <Link
+                              href={`/admin/ious/${iou.id}`}
+                              className="text-blue-600 hover:underline font-medium"
+                            >
+                              View
+                            </Link>
+                            {settleEligible && can("iouSettlements", "create") && (
+                              <Link
+                                href={`/admin/iou-settlements/create?iouId=${encodeURIComponent(iou.id)}`}
+                                className="text-emerald-700 hover:underline font-medium"
+                              >
+                                Settle
+                              </Link>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ================= TAB 5: PURCHASE ORDERS FOR THIS JOB ================= */}
       {activeTab === "purchase-orders" && canViewPos && (
         <div className="space-y-4">
@@ -2292,6 +2633,101 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
                         </tr>
                       );
                     })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ================= TAB: CLIENT POs ================= */}
+      {activeTab === "client-pos" && canViewClientPos && (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white p-4 rounded-xl border border-slate-200 shadow-2xs">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <FileCheck className="h-4 w-4 text-blue-600" />
+                <span>Client POs (Customer Purchase Orders)</span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                  {(currentJob.clientPos || []).length} Client PO
+                  {(currentJob.clientPos || []).length === 1 ? "" : "s"}
+                </span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Purchase orders received from the customer for this Job. Distinct from Supplier POs and Profit &amp; Loss revenue figures.
+              </p>
+            </div>
+            {canCreateClientPo && (
+              <Link
+                href={`/admin/client-pos?jobId=${currentJob.id}`}
+                className="inline-flex items-center gap-1.5 h-8 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white hover:bg-[#1d4ed8] shadow-2xs shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Manage / Add Client PO</span>
+              </Link>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xs">
+            {(currentJob.clientPos || []).length === 0 ? (
+              <div className="p-10 text-center space-y-2 text-slate-500">
+                <FileCheck className="h-10 w-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-semibold text-slate-700">No Client POs Linked Yet</p>
+                <p className="text-xs text-slate-500">
+                  Upload and link a customer Purchase Order to track its PO Value, Expiry Date, and original document.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="px-4 py-3">Client PO #</th>
+                      <th className="px-4 py-3">Client</th>
+                      <th className="px-4 py-3 text-right">PO Value</th>
+                      <th className="px-4 py-3">Expiry Date</th>
+                      <th className="px-4 py-3 text-center">Status</th>
+                      <th className="px-4 py-3">Original Document</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(currentJob.clientPos || []).map((cpo) => (
+                      <tr key={cpo.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3 font-mono font-bold text-blue-700">
+                          <Link href={`/admin/client-pos/${cpo.id}`} className="hover:underline">
+                            {cpo.poNumber}
+                          </Link>
+                        </td>
+                        <td className="px-4 py-3 text-slate-700">{cpo.clientName || currentJob.clientName || "—"}</td>
+                        <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">
+                          {formatCurrency(cpo.poValue, { showCurrencyPrefix: true })}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-slate-700">{cpo.expiryDate}</td>
+                        <td className="px-4 py-3 text-center">
+                          <StatusBadge status={cpo.status} />
+                        </td>
+                        <td className="px-4 py-3">
+                          <a
+                            href={`/api/client-pos/${cpo.id}/document?action=download`}
+                            className="inline-flex items-center gap-1 text-blue-700 hover:underline font-semibold"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span className="truncate max-w-[160px]">{cpo.originalFileName}</span>
+                          </a>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Link
+                            href={`/admin/client-pos/${cpo.id}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>View</span>
+                          </Link>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>

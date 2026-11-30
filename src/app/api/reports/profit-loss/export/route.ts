@@ -69,7 +69,23 @@ export async function GET(req: NextRequest) {
         Value: Number(report.summary.totalAdditionalExpenses.toFixed(2)),
       },
       {
-        Metric: "Total Actual Expenses (Supplier Invoices + Additional Expenses)",
+        Metric: "Approved IOU Settlement Expenses Total (LKR)",
+        Value: Number((report.summary.totalIouExpenses || 0).toFixed(2)),
+      },
+      {
+        Metric: "Approved IOU Overrun Cost (Included Above, Info)",
+        Value: Number((report.summary.totalApprovedOverrunAdditionalCost || 0).toFixed(2)),
+      },
+      {
+        Metric: "Pending IOU Overrun Requests (Unposted, Info)",
+        Value: Number((report.summary.totalPendingOverrunAdditionalCost || 0).toFixed(2)),
+      },
+      {
+        Metric: "Rejected IOU Overrun Cost (Excluded, Info)",
+        Value: Number((report.summary.totalRejectedOverrunAdditionalCost || 0).toFixed(2)),
+      },
+      {
+        Metric: "Total Actual Expenses (Supplier Invoices + Additional + IOU Settlements)",
         Value: Number(report.summary.totalActualCost.toFixed(2)),
       },
       {
@@ -114,6 +130,10 @@ export async function GET(req: NextRequest) {
       "Original Estimated Cost": Number(r.originalEstimatedCost.toFixed(2)),
       "Supplier Invoice Cost": Number(r.totalSupplierCost.toFixed(2)),
       "Additional Expenses": Number(r.additionalExpenses.toFixed(2)),
+      "IOU Settlement Expenses": Number((r.iouExpenses || 0).toFixed(2)),
+      "Approved Overrun (Info)": Number((r.approvedOverrunAdditionalCost || 0).toFixed(2)),
+      "Pending Overrun (Info)": Number((r.pendingOverrunAdditionalCost || 0).toFixed(2)),
+      "Rejected Overrun (Info)": Number((r.rejectedOverrunAdditionalCost || 0).toFixed(2)),
       "Total Actual Expenses": Number(r.totalActualCost.toFixed(2)),
       "Cost Saving": Number(r.costSaving.toFixed(2)),
       "Cost Overrun": Number(r.costOverrun.toFixed(2)),
@@ -179,6 +199,33 @@ export async function GET(req: NextRequest) {
         : [{ Info: "No active supplier invoices for selected jobs." }]
     );
     XLSX.utils.book_append_sheet(wb, wsInvoices, "Supplier Invoices");
+
+    // Sheet 5: Approved IOU Settlement Expenses
+    const iouExpenseRows: any[] = [];
+    for (const r of report.rows) {
+      for (const ie of r.iouExpensesBreakdown || []) {
+        iouExpenseRows.push({
+          "Job Number": r.jobCode,
+          "Job Name": r.jobName,
+          "Expense Date": ie.expenseDate,
+          "IOU Number": ie.iouNumber,
+          "Settlement Number": ie.settlementNumber,
+          Employee: ie.employeeName,
+          Component: ie.componentName,
+          Type: ie.isUnbudgeted ? "Unbudgeted / Additional" : "Existing Job Component",
+          Description: ie.description,
+          Vendor: ie.vendorName,
+          "Receipt #": ie.receiptNumber,
+          "Amount (LKR)": Number(ie.amount.toFixed(2)),
+        });
+      }
+    }
+    const wsIouExpenses = XLSX.utils.json_to_sheet(
+      iouExpenseRows.length > 0
+        ? iouExpenseRows
+        : [{ Info: "No approved IOU settlement expenses for selected jobs." }]
+    );
+    XLSX.utils.book_append_sheet(wb, wsIouExpenses, "IOU Settlement Expenses");
 
     const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
     const dateStamp = new Date().toISOString().split("T")[0];

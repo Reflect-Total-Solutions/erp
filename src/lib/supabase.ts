@@ -1,11 +1,11 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
-const supabaseUrl =
-  process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ctydjqzhrxcekkdltgul.supabase.co";
-const supabaseAnonKey =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "sb_publishable_BFzAtpvLrYajArICv51mkg_P7sUCpwm";
-const supabaseServiceKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY || "sb_secret_0oQdFKZ32lD1WqmS1WqFxQ_4HLHhqob";
+const getSupabaseUrl = () =>
+  (process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+const getSupabaseAnonKey = () =>
+  (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
+const getSupabaseServiceKey = () =>
+  (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
 export const DEFAULT_STORAGE_BUCKET =
   process.env.SUPABASE_STORAGE_BUCKET || "erp-documents";
@@ -14,21 +14,46 @@ export const SUPPLIER_INVOICES_BUCKET = "supplier-invoices";
 export const PURCHASE_ORDERS_BUCKET = "purchase-orders";
 export const SUPPLIER_PAYMENTS_BUCKET = "supplier-payments";
 export const JOB_ADDITIONAL_EXPENSES_BUCKET = "job-additional-expenses";
+export const IOU_SETTLEMENTS_BUCKET = "iou-settlements";
+export const CLIENT_POS_BUCKET = "client-pos";
 
 let adminClientInstance: SupabaseClient | null = null;
+let cachedAdminSignature = "";
 let publicClientInstance: SupabaseClient | null = null;
+let cachedPublicSignature = "";
+
+function formatStorageErrorMessage(rawMessage?: string): string {
+  const msg = String(rawMessage || "Unknown storage error");
+  if (
+    /invalid compact jws/i.test(msg) ||
+    /unregistered api key/i.test(msg) ||
+    /invalid jwt/i.test(msg)
+  ) {
+    return `Supabase Storage authentication failed (${msg}). Please update SUPABASE_SERVICE_ROLE_KEY in .env with an active Legacy service_role JWT key (eyJ...) or valid Secret key from Supabase Dashboard -> Project Settings -> API Keys, then restart the server.`;
+  }
+  return msg;
+}
 
 /**
  * Returns a Supabase client with admin/service-role privileges for server operations.
  */
 export function getSupabaseAdmin(): SupabaseClient {
-  if (!adminClientInstance) {
-    adminClientInstance = createClient(supabaseUrl, supabaseServiceKey, {
+  const url = getSupabaseUrl();
+  const key = getSupabaseServiceKey();
+  if (!url || !key) {
+    throw new Error(
+      "Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment variables."
+    );
+  }
+  const sig = `${url}|${key}`;
+  if (!adminClientInstance || cachedAdminSignature !== sig) {
+    adminClientInstance = createClient(url, key, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
       },
     });
+    cachedAdminSignature = sig;
   }
   return adminClientInstance;
 }
@@ -37,8 +62,12 @@ export function getSupabaseAdmin(): SupabaseClient {
  * Returns a standard Supabase client for client-side or anon usage.
  */
 export function getSupabaseClient(): SupabaseClient {
-  if (!publicClientInstance) {
-    publicClientInstance = createClient(supabaseUrl, supabaseAnonKey);
+  const url = getSupabaseUrl();
+  const key = getSupabaseAnonKey();
+  const sig = `${url}|${key}`;
+  if (!publicClientInstance || cachedPublicSignature !== sig) {
+    publicClientInstance = createClient(url, key);
+    cachedPublicSignature = sig;
   }
   return publicClientInstance;
 }
@@ -646,6 +675,240 @@ export async function uploadJobAdditionalExpenseReceipt({
       fileSize: "0 KB",
       mimeType: contentType,
       error: err?.message || "Unknown error during additional expense receipt upload",
+    };
+  }
+}
+
+/**
+ * Uploads an IOU Settlement bill/receipt or settlement-level document to private Supabase Storage:
+ * iou-settlements / [JOB-CODE] / [IOU-NUMBER] / [SETTLEMENT-NUMBER] / [SEGMENT] / [TIMESTAMP-RAND_FILENAME]
+ */
+export async function uploadIouSettlementAttachment({
+  buffer,
+  originalName,
+  jobCode,
+  iouNumber,
+  settlementNumber,
+  segment = "settlement",
+  contentType,
+  bucket = IOU_SETTLEMENTS_BUCKET,
+}: {
+  buffer: Buffer | Uint8Array | ArrayBuffer;
+  originalName: string;
+  jobCode: string;
+  iouNumber: string;
+  settlementNumber: string;
+  segment?: string;
+  contentType: string;
+  bucket?: string;
+}): Promise<UploadResult> {
+  try {
+    await ensureStorageBucket(bucket, false);
+    const admin = getSupabaseAdmin();
+
+    const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cleanIouNumber = (iouNumber || "IOU").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cleanSettlementNumber = (settlementNumber || "SET").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cleanSegment = (segment || "settlement").replace(/[^a-zA-Z0-9_-]/g, "_");
+
+    const cleanOriginalName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const uniquePrefix = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const storedFileName = `${uniquePrefix}_${cleanOriginalName}`;
+
+    const storagePath = `${cleanJobCode}/${cleanIouNumber}/${cleanSettlementNumber}/${cleanSegment}/${storedFileName}`;
+
+    const byteLength =
+      buffer instanceof Buffer ? buffer.length : (buffer as ArrayBuffer).byteLength;
+    const sizeKB = Math.round(byteLength / 1024);
+    const formattedSize =
+      sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
+
+    const { error: uploadError } = await admin.storage
+      .from(bucket)
+      .upload(storagePath, buffer, {
+        contentType: contentType || "application/octet-stream",
+        upsert: false,
+      });
+
+    if (uploadError) {
+      console.error("Supabase IOU Settlement attachment upload error:", uploadError);
+      return {
+        success: false,
+        fileUrl: "",
+        storagePath: "",
+        bucketName: bucket,
+        fileName: cleanOriginalName,
+        storedFileName: "",
+        originalFileName: cleanOriginalName,
+        fileSize: formattedSize,
+        mimeType: contentType,
+        error: formatStorageErrorMessage(uploadError.message),
+      };
+    }
+
+    const { data: signedData } = await admin.storage
+      .from(bucket)
+      .createSignedUrl(storagePath, 3600);
+
+    const signedUrl = signedData?.signedUrl || "";
+
+    return {
+      success: true,
+      fileUrl: signedUrl,
+      signedUrl,
+      storagePath,
+      bucketName: bucket,
+      fileName: cleanOriginalName,
+      storedFileName,
+      originalFileName: cleanOriginalName,
+      fileSize: formattedSize,
+      mimeType: contentType,
+    };
+  } catch (err: any) {
+    console.error("uploadIouSettlementAttachment exception:", err);
+    return {
+      success: false,
+      fileUrl: "",
+      storagePath: "",
+      bucketName: bucket,
+      fileName: originalName,
+      storedFileName: "",
+      originalFileName: originalName,
+      fileSize: "0 KB",
+      mimeType: contentType,
+      error: formatStorageErrorMessage(
+        err?.message || "Unknown error during IOU settlement attachment upload"
+      ),
+    };
+  }
+}
+
+/**
+ * Uploads an IOU Reimbursement payment proof to private Supabase Storage:
+ * iou-settlements / [JOB-CODE] / [IOU-NUMBER] / reimbursements / [RMB-NUMBER] / [TIMESTAMP-RAND_FILENAME]
+ */
+export async function uploadIouReimbursementReceipt({
+  buffer,
+  originalName,
+  jobCode,
+  iouNumber,
+  reimbursementNumber,
+  contentType,
+  bucket = IOU_SETTLEMENTS_BUCKET,
+}: {
+  buffer: Buffer | Uint8Array | ArrayBuffer;
+  originalName: string;
+  jobCode: string;
+  iouNumber: string;
+  reimbursementNumber: string;
+  contentType: string;
+  bucket?: string;
+}): Promise<UploadResult> {
+  return uploadIouSettlementAttachment({
+    buffer,
+    originalName,
+    jobCode,
+    iouNumber,
+    settlementNumber: "reimbursements",
+    segment: reimbursementNumber || "rmb",
+    contentType,
+    bucket,
+  });
+}
+
+/**
+ * Uploads an original Client PO document to private Supabase Storage:
+ * client-pos / [JOB-CODE] / [CLEAN-PO-NUMBER] / [TIMESTAMP-RAND_FILENAME]
+ */
+export async function uploadClientPoDocument({
+  buffer,
+  originalName,
+  jobCode,
+  poNumber,
+  contentType,
+  bucket = CLIENT_POS_BUCKET,
+}: {
+  buffer: Buffer | Uint8Array | ArrayBuffer;
+  originalName: string;
+  jobCode: string;
+  poNumber: string;
+  contentType: string;
+  bucket?: string;
+}): Promise<UploadResult> {
+  try {
+    await ensureStorageBucket(bucket, false);
+    const admin = getSupabaseAdmin();
+
+    const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cleanPoNumber = (poNumber || "CLIENT_PO").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cleanOriginalName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const uniquePrefix = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+    const storedFileName = `${uniquePrefix}_${cleanOriginalName}`;
+
+    const storagePath = `${cleanJobCode}/${cleanPoNumber}/${storedFileName}`;
+
+    const byteLength =
+      buffer instanceof Buffer ? buffer.length : (buffer as ArrayBuffer).byteLength;
+    const sizeKB = Math.round(byteLength / 1024);
+    const formattedSize =
+      sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
+
+    const { error: uploadError } = await admin.storage
+      .from(bucket)
+      .upload(storagePath, buffer, {
+        contentType: contentType || "application/octet-stream",
+        upsert: false,
+      });
+
+    if (uploadError) {
+      console.error("Supabase Client PO upload error:", uploadError);
+      return {
+        success: false,
+        fileUrl: "",
+        storagePath: "",
+        bucketName: bucket,
+        fileName: cleanOriginalName,
+        storedFileName: "",
+        originalFileName: cleanOriginalName,
+        fileSize: formattedSize,
+        mimeType: contentType,
+        error: formatStorageErrorMessage(uploadError.message),
+      };
+    }
+
+    const { data: signedData } = await admin.storage
+      .from(bucket)
+      .createSignedUrl(storagePath, 3600);
+
+    const signedUrl = signedData?.signedUrl || "";
+
+    return {
+      success: true,
+      fileUrl: signedUrl,
+      signedUrl,
+      storagePath,
+      bucketName: bucket,
+      fileName: cleanOriginalName,
+      storedFileName,
+      originalFileName: cleanOriginalName,
+      fileSize: formattedSize,
+      mimeType: contentType,
+    };
+  } catch (err: any) {
+    console.error("uploadClientPoDocument exception:", err);
+    return {
+      success: false,
+      fileUrl: "",
+      storagePath: "",
+      bucketName: bucket,
+      fileName: originalName,
+      storedFileName: "",
+      originalFileName: originalName,
+      fileSize: "0 KB",
+      mimeType: contentType,
+      error: formatStorageErrorMessage(
+        err?.message || "Unknown error during Client PO document upload"
+      ),
     };
   }
 }

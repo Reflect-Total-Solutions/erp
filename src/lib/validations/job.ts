@@ -93,6 +93,8 @@ export const jobCreateSchema = z.object({
   fileHash: z.string().optional().nullable(),
   totalCost: z.coerce.number().optional().default(0),
   grandTotal: z.coerce.number().optional().default(0),
+  approvalWorkflowId: z.string().optional().nullable(),
+  approvalTemplateId: z.string().optional().nullable(),
   documents: z.array(jobDocumentSchema).optional().default([]),
   costCategories: z.array(jobCostCategorySchema).optional().default([]),
   costItems: z.array(jobCostItemSchema).optional().default([]),

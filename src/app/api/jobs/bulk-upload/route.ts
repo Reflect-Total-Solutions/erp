@@ -6,6 +6,8 @@ import { uploadToSupabaseStorage } from "@/lib/supabase";
 import { calculateFileHash } from "@/lib/excel-parser";
 import { logAuditEvent } from "@/lib/audit";
 import { roundFinancial, toDecimal } from "@/lib/financial";
+import { initializeJobApprovalCycleTx } from "@/lib/job-approval-helpers";
+import { startApprovalWorkflowTx } from "@/lib/approval-engine";
 
 export async function POST(req: NextRequest) {
   const session = await getSession();
@@ -472,6 +474,25 @@ export async function POST(req: NextRequest) {
               },
             },
           });
+
+          if (job.status === "PENDING_APPROVAL") {
+            const dynamicWf = await startApprovalWorkflowTx(tx, {
+              moduleKey: "jobs",
+              operationKey: "JOB_APPROVAL",
+              recordId: job.id,
+              recordReference: job.jobCode || job.name,
+              recordTitle: job.name,
+              jobId: job.id,
+              submittedById: session.userId,
+              preferredTemplateId: config.approvalTemplateId || null,
+            });
+            if (!dynamicWf) {
+              await initializeJobApprovalCycleTx(tx, {
+                jobId: job.id,
+                preferredWorkflowId: config.approvalWorkflowId || null,
+              });
+            }
+          }
 
           return job;
         });

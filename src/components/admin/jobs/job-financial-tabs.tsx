@@ -622,9 +622,22 @@ export function JobProfitLossTab({
               </span>
             </div>
 
+            <div className="flex justify-between py-2">
+              <span className="text-slate-600">
+                Approved IOU Settlement Expenses (
+                {overview.iouExpensesCount || 0} line
+                {(overview.iouExpensesCount || 0) === 1 ? "" : "s"})
+              </span>
+              <span className="font-mono font-semibold text-indigo-700">
+                {formatCurrency(overview.iouExpensesTotal || 0, {
+                  showCurrencyPrefix: true,
+                })}
+              </span>
+            </div>
+
             <div className="flex justify-between py-2 bg-slate-50/80 px-2 -mx-2 rounded">
               <span className="font-semibold text-slate-800">
-                Total Actual Expenses (Supplier Inv. + Add&apos;l Exp.)
+                Total Actual Expenses (Invoices + Add&apos;l + IOU Settlements)
               </span>
               <span className="font-mono font-bold text-slate-900">
                 {formatCurrency(overview.totalActualCost, {
@@ -865,6 +878,20 @@ export function JobProfitLossTab({
                             ))}
                           </div>
                         )}
+                      {(row.linkedIouSettlements || []).length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {(row.linkedIouSettlements || []).map((ls, idx) => (
+                            <span
+                              key={`${ls.expenseItemId}-${idx}`}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-mono"
+                              title={`IOU ${ls.iouNumber} • ${ls.employeeName} (${ls.expenseDate})`}
+                            >
+                              <span>{ls.settlementNumber}</span>
+                              <span className="font-bold">({formatCurrency(ls.amount)})</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3.5 py-3 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
                       {permissions.canViewOriginalCosts ? (
@@ -877,7 +904,14 @@ export function JobProfitLossTab({
                     </td>
                     <td className="px-3.5 py-3 text-right font-mono font-semibold text-blue-800 whitespace-nowrap">
                       {permissions.canViewActualSupplierCosts ? (
-                        formatCurrency(row.actualInvoiceCost)
+                        <div>
+                          <div>{formatCurrency(row.totalItemActualCost ?? row.actualInvoiceCost)}</div>
+                          {(row.actualIouCost || 0) > 0 && (
+                            <span className="text-[10px] text-indigo-700 block">
+                              Incl. {formatCurrency(row.actualIouCost || 0)} IOU
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
                           <Lock className="h-3 w-3" /> Restricted
@@ -1056,6 +1090,61 @@ export function JobProfitLossTab({
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono text-amber-700">
                         {formatCurrency(ui.outstandingAllocatedAmount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+      {/* Unbudgeted / Additional IOU Settlement Items Breakdown */}
+      {comparison &&
+        (comparison.unbudgetedIouItems || []).length > 0 && (
+          <div className="bg-white rounded-xl border border-indigo-200 overflow-hidden shadow-2xs">
+            <div className="px-5 py-3 bg-indigo-50/70 border-b border-indigo-200 flex items-center justify-between">
+              <h4 className="text-xs font-bold text-indigo-900 uppercase tracking-wider">
+                New / Unbudgeted IOU Settlement Expenses ({comparison.unbudgetedIouItems?.length})
+              </h4>
+              <span className="text-[11px] font-mono font-bold text-indigo-800">
+                Total:{" "}
+                {formatCurrency(comparison.totals.unbudgetedIouCost || 0, {
+                  showCurrencyPrefix: true,
+                })}
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-[10px] font-semibold uppercase text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="px-4 py-2">Settlement #</th>
+                    <th className="px-4 py-2">IOU #</th>
+                    <th className="px-4 py-2">Employee</th>
+                    <th className="px-4 py-2">Component &amp; Classification</th>
+                    <th className="px-4 py-2">Description</th>
+                    <th className="px-4 py-2 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(comparison.unbudgetedIouItems || []).map((ui) => (
+                    <tr key={ui.expenseItemId} className="hover:bg-slate-50">
+                      <td className="px-4 py-2.5 font-mono font-bold text-blue-700">
+                        {ui.settlementNumber}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-700">{ui.iouNumber}</td>
+                      <td className="px-4 py-2.5 text-slate-700">{ui.employeeName}</td>
+                      <td className="px-4 py-2.5">
+                        <span className="font-semibold text-slate-900">{ui.componentName}</span>
+                        {ui.expenseClassification && (
+                          <span className="ml-1.5 px-1.5 py-0.2 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">
+                            {ui.expenseClassification}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-700">{ui.description}</td>
+                      <td className="px-4 py-2.5 text-right font-mono font-bold text-slate-900">
+                        {formatCurrency(ui.amount)}
                       </td>
                     </tr>
                   ))}

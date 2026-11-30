@@ -57,6 +57,9 @@ export interface CustomerInvoice {
   updatedAt: string;
 }
 
+
+
+
 export interface InvoiceRevision {
   id: string;
   invoiceId: string;
@@ -195,6 +198,7 @@ export interface Job {
     originalEstimatedJobCost: number;
     totalSupplierCost: number;
     additionalExpensesTotal: number;
+    iouExpensesTotal?: number;
     otherCosts: number;
     totalActualCost: number;
     costDifference: number;
@@ -207,15 +211,61 @@ export interface Job {
     isBudgetExceeded: boolean;
     supplierInvoicesCount: number;
     additionalExpensesCount?: number;
+    iouExpensesCount?: number;
+    iouUnbudgetedTotal?: number;
     supplierPaidAmount: number;
     supplierOutstandingBalance: number;
+  };
+  ious?: Iou[];
+  iouSummary?: {
+    totalIousCount: number;
+    issuedIousCount: number;
+    totalIssuedAmount: number;
+    totalSettledAmount: number;
+    totalReturnedAmount: number;
+    remainingBalance: number;
+    reimbursementDue: number;
+  };
+  approvalWorkflowId?: string | null;
+  currentApprovalStage?: number | null;
+  approvalWorkflow?: JobApprovalWorkflow | null;
+  approvalStageInstances?: JobApprovalStageInstance[];
+  clientPos?: ClientPo[];
+  clientPoSummary?: {
+    totalCount: number;
+    activeCount: number;
+    expiringSoonCount: number;
+    expiredCount: number;
+    totalClientPoValue: number;
+  };
+  additionalCostSummary?: {
+    totalRequestsCount: number;
+    pendingCount: number;
+    pendingAmount: number;
+    approvedAdditionalAmount: number;
+    rejectedAdditionalAmount: number;
   };
   costComparison?: {
     rows: JobCostComparisonRow[];
     unlinkedItems: JobUnlinkedInvoiceItemRow[];
+    unbudgetedIouItems?: Array<{
+      expenseItemId: string;
+      settlementId: string;
+      settlementNumber: string;
+      iouId: string;
+      iouNumber: string;
+      employeeName: string;
+      expenseDate: string;
+      componentName: string;
+      expenseClassification?: string | null;
+      description: string;
+      amount: number;
+    }>;
     totals: {
       originalJobCost: number;
       actualInvoiceCost: number;
+      actualIouCost?: number;
+      totalItemActualCost?: number;
       costDifference: number;
       costSaving: number;
       costOverrun: number;
@@ -223,6 +273,7 @@ export interface Job {
       paidAllocatedAmount: number;
       outstandingInvoiceAmount: number;
       unlinkedActualCost: number;
+      unbudgetedIouCost?: number;
     };
   };
   financialPermissions?: {
@@ -246,7 +297,9 @@ export interface JobCostComparisonRow {
   originalRate: number;
   originalJobCost: number;
   actualInvoiceCost: number;
-  costDifference: number; // originalJobCost - actualInvoiceCost
+  actualIouCost?: number;
+  totalItemActualCost?: number;
+  costDifference: number; // originalJobCost - (actualInvoiceCost + actualIouCost)
   costSaving: number;     // max(costDifference, 0)
   costOverrun: number;    // max(-costDifference, 0)
   varianceStatus: "SAVING" | "OVERRUN" | "ON_BUDGET" | "UNINVOICED";
@@ -263,6 +316,16 @@ export interface JobCostComparisonRow {
     itemAmount: number;
     paidAllocatedAmount: number;
     outstandingAllocatedAmount: number;
+  }>;
+  linkedIouSettlements?: Array<{
+    expenseItemId: string;
+    settlementId: string;
+    settlementNumber: string;
+    iouId: string;
+    iouNumber: string;
+    employeeName: string;
+    expenseDate: string;
+    amount: number;
   }>;
 }
 
@@ -327,6 +390,9 @@ export interface JobAdditionalExpense {
   createdAt: string;
   updatedAt: string;
 }
+
+
+
 
 export interface Supplier {
   id: string;
@@ -421,6 +487,11 @@ export interface ModulePermission {
   moveToPending?: boolean;
   cancel?: boolean;
   reverse?: boolean;
+  recordReturn?: boolean;
+  recordReimbursement?: boolean;
+  uploadAttachment?: boolean;
+  downloadAttachment?: boolean;
+  deleteAttachment?: boolean;
   downloadReceipt?: boolean;
   exportReports?: boolean;
   viewOutstanding?: boolean;
@@ -632,6 +703,9 @@ export interface SupplierPayment {
   updatedAt: string;
 }
 
+
+
+
 export interface SupplierPaymentSettings {
   id: string;
   timezone: string;
@@ -720,6 +794,9 @@ export interface SupplierInvoice {
   createdAt: string;
   updatedAt: string;
 }
+
+
+
 
 // ─── Purchase Order Management ────────────────────────────────────────────────
 
@@ -943,6 +1020,9 @@ export interface PurchaseOrder {
   updatedAt: string;
 }
 
+
+
+
 export interface JobProfitLossSummary {
   jobId: string;
   jobCode: string;
@@ -954,6 +1034,7 @@ export interface JobProfitLossSummary {
   originalEstimatedCost: number;
   totalSupplierCost: number;
   additionalExpenses: number;
+  iouExpenses?: number;
   otherCosts: number;
   totalActualCost: number;
   costDifference: number;
@@ -964,6 +1045,7 @@ export interface JobProfitLossSummary {
   financialStatus: "High Margin" | "Healthy" | "Low Margin" | "Over Budget" | "N/A";
   supplierInvoicesCount: number;
   additionalExpensesCount?: number;
+  iouExpensesCount?: number;
   supplierPaidAmount?: number;
   supplierOutstandingBalance?: number;
   createdByName?: string;
@@ -979,6 +1061,7 @@ export interface DashboardStats {
   totalSupplierInvoices: number;
   totalSupplierInvoiceAmount: number;
   totalAdditionalExpenses?: number;
+  totalIouExpenses?: number;
   jobsWithSupplierInvoices: number;
   jobsWithoutSupplierInvoices: number;
   totalActualJobCosts: number;
@@ -996,3 +1079,638 @@ export interface DashboardStats {
     totalInvoiceAmount: number;
   }>;
 }
+
+// ─── IOU Management & IOU Settlement ─────────────────────────────────────────
+
+export type IouStatus =
+  | "DRAFT"
+  | "SUBMITTED"
+  | "APPROVED"
+  | "ISSUED"
+  | "PARTIALLY_SETTLED"
+  | "AWAITING_REIMBURSEMENT"
+  | "SETTLED"
+  | "REJECTED"
+  | "CANCELLED"
+  | string;
+
+export type IouSettlementStatus =
+  | "DRAFT"
+  | "SUBMITTED"
+  | "APPROVED"
+  | "REJECTED"
+  | "CANCELLED"
+  | string;
+
+export type IouReimbursementStatus =
+  | "PENDING"
+  | "APPROVED"
+  | "PAID"
+  | "CANCELLED"
+  | string;
+
+export interface IouApprovalHistoryItem {
+  id: string;
+  iouId: string;
+  userId?: string | null;
+  userName?: string | null;
+  userEmail?: string | null;
+  action: string;
+  previousStatus: string;
+  newStatus: string;
+  reason?: string | null;
+  notes?: string | null;
+  createdAt: string;
+}
+
+export interface IouAuditLogItem {
+  id: string;
+  iouId: string;
+  userId?: string | null;
+  userName?: string | null;
+  action: string;
+  reason?: string | null;
+  previousData?: any;
+  newData?: any;
+  createdAt: string;
+}
+
+export interface IouReturnItem {
+  id: string;
+  returnNumber: string;
+  iouId: string;
+  jobId: string;
+  returnDate: string;
+  amount: number;
+  paymentMethod: string;
+  referenceNumber?: string | null;
+  receivedById?: string | null;
+  receivedByName?: string | null;
+  returnedById?: string | null;
+  returnedByName?: string | null;
+  notes?: string | null;
+  status: "RECORDED" | "CANCELLED" | string;
+  cancellationReason?: string | null;
+  cancelledAt?: string | null;
+  cancelledByName?: string | null;
+  createdAt: string;
+}
+
+export interface IouReimbursementItem {
+  id: string;
+  reimbursementNumber: string;
+  iouId: string;
+  settlementId?: string | null;
+  settlementNumber?: string | null;
+  jobId: string;
+  employeeId: string;
+  employeeName?: string | null;
+  amount: number;
+  status: IouReimbursementStatus;
+  paymentDate?: string | null;
+  paymentMethod?: string | null;
+  referenceNumber?: string | null;
+  notes?: string | null;
+  attachmentName?: string | null;
+  attachmentOriginalName?: string | null;
+  attachmentBucket?: string | null;
+  attachmentStoragePath?: string | null;
+  attachmentSize?: string | null;
+  attachmentMimeType?: string | null;
+  authorizedByName?: string | null;
+  authorizedAt?: string | null;
+  paidByName?: string | null;
+  paidAt?: string | null;
+  cancelledByName?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  createdAt: string;
+}
+
+export interface IouSettlementAttachmentItem {
+  id: string;
+  settlementId: string;
+  expenseItemId?: string | null;
+  iouId?: string | null;
+  jobId?: string | null;
+  scope: "SETTLEMENT_DOCUMENT" | "LINE_RECEIPT" | string;
+  fileName: string;
+  originalFileName?: string | null;
+  storedFileName?: string | null;
+  bucketName: string;
+  storagePath: string;
+  fileSize: string;
+  fileType?: string | null;
+  mimeType: string;
+  fileUrl: string;
+  uploadedById?: string | null;
+  uploadedByName?: string | null;
+  createdAt: string;
+}
+
+export interface IouSettlementExpenseLine {
+  id: string;
+  settlementId: string;
+  jobId: string;
+  rowNumber: number;
+  expenseDate: string;
+  isUnbudgeted: boolean;
+  jobCostCategoryId?: string | null;
+  jobCostCategoryName?: string | null;
+  jobCostItemId?: string | null;
+  componentName: string;
+  expenseClassification?: string | null;
+  description: string;
+  vendorName?: string | null;
+  receiptNumber?: string | null;
+  quantity?: number | null;
+  unit?: string | null;
+  unitPrice?: number | null;
+  amount: number;
+  notes?: string | null;
+  status: "ACTIVE" | "CANCELLED" | string;
+  cancellationReason?: string | null;
+  attachments?: IouSettlementAttachmentItem[];
+  createdAt: string;
+}
+
+export interface IouSettlementAuditLogItem {
+  id: string;
+  settlementId: string;
+  iouId: string;
+  userId?: string | null;
+  userName?: string | null;
+  action: string;
+  reason?: string | null;
+  previousData?: any;
+  newData?: any;
+  createdAt: string;
+}
+
+export interface IouSettlement {
+  id: string;
+  settlementNumber: string;
+  iouId: string;
+  iouNumber?: string;
+  iouAmountIssued?: number;
+  iouRemainingBalance?: number;
+  jobId: string;
+  jobCode?: string;
+  jobName?: string;
+  clientName?: string | null;
+  employeeId: string;
+  employeeName?: string;
+  employeeEmail?: string | null;
+  settlementDate: string;
+  status: IouSettlementStatus;
+  totalExpenseAmount: number;
+  amountReturnedOnIou?: number;
+  reimbursementDueOnIou?: number;
+  notes?: string | null;
+  requiresReapproval?: boolean;
+  reapprovalReason?: string | null;
+  submittedById?: string | null;
+  submittedByName?: string | null;
+  submittedAt?: string | null;
+  approvedById?: string | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  rejectedById?: string | null;
+  rejectedByName?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  createdById?: string | null;
+  createdByName?: string | null;
+  items?: IouSettlementExpenseLine[];
+  attachments?: IouSettlementAttachmentItem[];
+  additionalApprovals?: AdditionalCostApprovalItem[];
+  auditLogs?: IouSettlementAuditLogItem[];
+  itemCount?: number;
+  budgetedItemCount?: number;
+  unbudgetedItemCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+
+
+
+export interface IouRequestedComponentItem {
+  id: string;
+  iouId: string;
+  jobId: string;
+  jobCostCategoryId?: string | null;
+  jobCostItemId: string;
+  categoryName: string;
+  itemNumber?: number | null;
+  itemDescription: string;
+  rcNrc?: string | null;
+  estimatedQuantity: number;
+  estimatedRate: number;
+  estimatedTotalCost: number;
+  requestedAmount: number;
+  approvedAmount: number;
+  createdAt?: string;
+}
+
+export interface Iou {
+  id: string;
+  iouNumber: string;
+  jobId: string;
+  jobCode?: string;
+  jobName?: string;
+  clientName?: string | null;
+  jobStatus?: string;
+  requestedById: string;
+  requestedByName?: string;
+  requestedByEmail?: string | null;
+  iouDate: string;
+  purpose: string;
+  notes?: string | null;
+  currency: string;
+  amountRequested: number;
+  amountApproved: number;
+  amountIssued: number;
+  totalSettledAmount: number;
+  totalReturnedAmount: number;
+  totalReimbursedAmount: number;
+  remainingBalance: number;
+  reimbursementDue: number;
+  pendingSettlementAmount?: number;
+  hasUnresolvedSettlement?: boolean;
+  status: IouStatus;
+  issueMethod?: string | null;
+  issueReference?: string | null;
+  submittedById?: string | null;
+  submittedByName?: string | null;
+  submittedAt?: string | null;
+  approvedById?: string | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  rejectedById?: string | null;
+  rejectedByName?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  issuedById?: string | null;
+  issuedByName?: string | null;
+  issuedAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  settledAt?: string | null;
+  createdById?: string | null;
+  createdByName?: string | null;
+  settlements?: IouSettlement[];
+  returns?: IouReturnItem[];
+  reimbursements?: IouReimbursementItem[];
+  requestedComponents?: IouRequestedComponentItem[];
+  approvalHistory?: IouApprovalHistoryItem[];
+  auditLogs?: IouAuditLogItem[];
+  settlementCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+
+
+
+export interface JobCostItemSettlementInfo {
+  id: string;
+  jobId: string;
+  categoryId?: string | null;
+  categoryName: string;
+  itemNumber?: number | null;
+  description: string;
+  rcNrc?: string | null;
+  quantity: number;
+  rate: number;
+  originalAmount: number;
+  invoicedAmount: number;
+  iouSettledAmount: number;
+  totalActualRecordedAmount: number;
+  remainingBudget: number;
+}
+
+// ─── Client PO Management ─────────────────────────────────────────────────────
+
+export type ClientPoStatus = "ACTIVE" | "EXPIRING_SOON" | "EXPIRED" | "CANCELLED";
+
+export interface ClientPoAuditLogItem {
+  id: string;
+  clientPoId: string;
+  userId?: string | null;
+  userName?: string;
+  action: string;
+  reason?: string | null;
+  previousData?: any;
+  newData?: any;
+  createdAt: string;
+}
+
+export interface ClientPo {
+  id: string;
+  poNumber: string;
+  jobId: string;
+  jobCode?: string;
+  jobName?: string;
+  jobStatus?: string;
+  jobGrandTotal?: number;
+  clientName?: string | null;
+  poDate?: string | null;
+  expiryDate: string;
+  poValue: number;
+  currency: string;
+  status: ClientPoStatus;
+  daysUntilExpiry?: number | null;
+  description?: string | null;
+  fileName: string;
+  originalFileName: string;
+  storedFileName: string;
+  bucketName: string;
+  storagePath: string;
+  fileSize?: string | null;
+  fileType: string;
+  mimeType?: string | null;
+  fileUrl: string;
+  createdById?: string | null;
+  createdByName?: string | null;
+  updatedById?: string | null;
+  updatedByName?: string | null;
+  cancelledByName?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  auditLogs?: ClientPoAuditLogItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+
+
+
+// ─── Additional Cost Approvals (IOU Settlement Overruns) ──────────────────────
+
+export type AdditionalCostApprovalStatus =
+  | "PENDING"
+  | "APPROVED"
+  | "PARTIALLY_APPROVED"
+  | "REJECTED"
+  | "CANCELLED";
+
+export interface AdditionalCostApprovalHistoryItem {
+  id: string;
+  additionalCostApprovalId: string;
+  userId?: string | null;
+  userName?: string;
+  action: string;
+  previousStatus: string;
+  newStatus: string;
+  approvedAmount?: number | null;
+  rejectedAmount?: number | null;
+  reason?: string | null;
+  notes?: string | null;
+  createdAt: string;
+}
+
+export interface AdditionalCostApprovalItem {
+  id: string;
+  requestNumber: string;
+  iouId: string;
+  iouNumber?: string;
+  settlementId: string;
+  settlementNumber?: string;
+  settlementStatus?: string;
+  settlementExpenseItemId: string;
+  expenseDescription?: string;
+  expenseDate?: string;
+  vendorName?: string | null;
+  receiptNumber?: string | null;
+  iouRequestedComponentId?: string | null;
+  jobId: string;
+  jobCode?: string;
+  jobName?: string;
+  clientName?: string | null;
+  jobCostCategoryId?: string | null;
+  jobCostItemId?: string | null;
+  employeeId: string;
+  employeeName?: string;
+  componentName: string;
+  isUnbudgeted: boolean;
+  approvedIouAmount: number;
+  actualExpenseAmount: number;
+  additionalAmountRequested: number;
+  approvedAdditionalAmount: number;
+  rejectedAdditionalAmount: number;
+  status: AdditionalCostApprovalStatus;
+  decisionNotes?: string | null;
+  rejectionReason?: string | null;
+  decidedById?: string | null;
+  decidedByName?: string | null;
+  decidedAt?: string | null;
+  attachments?: IouSettlementAttachmentItem[];
+  history?: AdditionalCostApprovalHistoryItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+
+
+
+// ─── Configurable Multi-Stage Job Approval ────────────────────────────────────
+
+export type JobApprovalStageStatus =
+  | "WAITING"
+  | "PENDING"
+  | "APPROVED"
+  | "REJECTED"
+  | "SUPERSEDED";
+
+export interface JobApprovalWorkflowStageItem {
+  id?: string;
+  workflowId?: string;
+  stageNumber: number;
+  stageName: string;
+  assignedApproverId?: string | null;
+  assignedApproverName?: string | null;
+  assignedApproverEmail?: string | null;
+  substituteApproverId?: string | null;
+  substituteApproverName?: string | null;
+  substituteApproverEmail?: string | null;
+  isRequired: boolean;
+}
+
+export interface JobApprovalWorkflow {
+  id: string;
+  name: string;
+  description?: string | null;
+  stageCount: number;
+  isDefault: boolean;
+  isActive: boolean;
+  createdById?: string | null;
+  createdByName?: string | null;
+  stages: JobApprovalWorkflowStageItem[];
+  activeJobsCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+
+
+
+export interface JobApprovalStageInstance {
+  id: string;
+  jobId: string;
+  cycleNumber: number;
+  workflowId?: string | null;
+  workflowName: string;
+  stageNumber: number;
+  stageName: string;
+  assignedApproverId?: string | null;
+  assignedApproverName?: string | null;
+  substituteApproverId?: string | null;
+  substituteApproverName?: string | null;
+  status: JobApprovalStageStatus;
+  decision?: string | null;
+  actualReviewerId?: string | null;
+  actualReviewerName?: string | null;
+  comments?: string | null;
+  rejectionReason?: string | null;
+  decidedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ─── Dynamic Centralized Approval Stages & Templates System ───────────────────
+
+export type StageApprovalRule = "ANY_ONE" | "ALL_REQUIRED";
+export type ApprovalWorkflowStatus = "IN_PROGRESS" | "APPROVED" | "REJECTED" | "CANCELLED";
+export type ApprovalStageInstanceStatus =
+  | "WAITING"
+  | "PENDING"
+  | "APPROVED"
+  | "REJECTED"
+  | "SKIPPED"
+  | "SUPERSEDED";
+
+export interface ApprovalTemplateStageApproverItem {
+  id?: string;
+  userId: string;
+  userName: string;
+  userEmail?: string | null;
+  jobTitle?: string | null;
+  roleName?: string | null;
+  isRequired: boolean;
+}
+
+export interface ApprovalTemplateStageItem {
+  id?: string;
+  templateId?: string;
+  stageOrder: number;
+  stageName: string;
+  description?: string | null;
+  approvalRule: StageApprovalRule;
+  isActive: boolean;
+  approvers: ApprovalTemplateStageApproverItem[];
+}
+
+export interface ApprovalTemplate {
+  id: string;
+  name: string;
+  moduleKey: string;
+  operationKey: string;
+  description?: string | null;
+  isActive: boolean;
+  isDefault: boolean;
+  requireApproval: boolean;
+  createdById?: string | null;
+  createdByName?: string | null;
+  stages: ApprovalTemplateStageItem[];
+  workflowCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApprovalWorkflowApproverItem {
+  id: string;
+  workflowStageId: string;
+  userId: string;
+  userName: string;
+  userEmail?: string | null;
+  hasApproved: boolean;
+  hasRejected: boolean;
+  decision?: string | null;
+  comment?: string | null;
+  decidedAt?: string | null;
+}
+
+export interface ApprovalWorkflowStageItem {
+  id: string;
+  workflowId: string;
+  stageOrder: number;
+  stageName: string;
+  description?: string | null;
+  approvalRule: StageApprovalRule;
+  status: ApprovalStageInstanceStatus;
+  activatedAt?: string | null;
+  completedAt?: string | null;
+  decidedBySummary?: string | null;
+  approvers: ApprovalWorkflowApproverItem[];
+}
+
+export interface ApprovalActionHistoryItem {
+  id: string;
+  workflowId: string;
+  workflowStageId?: string | null;
+  stageOrder?: number | null;
+  stageName?: string | null;
+  actorUserId?: string | null;
+  actorName: string;
+  action: string;
+  comment?: string | null;
+  previousStatus: string;
+  newStatus: string;
+  createdAt: string;
+}
+
+export interface ApprovalWorkflow {
+  id: string;
+  workflowNumber: string;
+  templateId?: string | null;
+  templateName: string;
+  moduleKey: string;
+  operationKey: string;
+  recordId: string;
+  recordReference: string;
+  recordTitle?: string | null;
+  recordLinkUrl: string;
+  jobId?: string | null;
+  jobCode?: string | null;
+  jobName?: string | null;
+  cycleNumber: number;
+  currentStageOrder: number;
+  totalStages: number;
+  status: ApprovalWorkflowStatus;
+  submittedById?: string | null;
+  submittedByName?: string | null;
+  submittedAt: string;
+  completedAt?: string | null;
+  rejectedById?: string | null;
+  rejectedByName?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  stages: ApprovalWorkflowStageItem[];
+  histories?: ApprovalActionHistoryItem[];
+  pendingStageOrder?: number | null;
+  pendingStageName?: string | null;
+  canCurrentUserApprove?: boolean;
+  canCurrentUserReject?: boolean;
+  isCurrentUserAssignedToPendingStage?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+

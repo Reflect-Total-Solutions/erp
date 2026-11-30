@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Modal } from "@/components/admin/ui/modal";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { useAdminData } from "@/context/admin-data-context";
 import { Job, JobCostCategory, JobCostItem } from "@/types/admin";
 import { formatCurrency } from "@/lib/financial";
 import {
@@ -59,9 +60,23 @@ export function JobApprovalModal({
 
   if (!job) return null;
 
+  const { currentUserId, activeUserId } = useAdminData();
+  const viewerId = activeUserId || currentUserId;
   const isAdmin = currentRole.toLowerCase() === "admin";
   const isSupervisor = currentRole.toLowerCase() === "supervisor";
   const canApprove = isAdmin || isSupervisor;
+
+  const allStageInstances = job.approvalStageInstances || [];
+  const maxCycle = allStageInstances.reduce((m, s) => Math.max(m, s.cycleNumber), 0);
+  const currentCycleStages = allStageInstances
+    .filter((s) => s.cycleNumber === maxCycle)
+    .sort((a, b) => a.stageNumber - b.stageNumber);
+  const activePendingStage = currentCycleStages.find((s) => s.status === "PENDING") || null;
+  const isAssignedForPendingStage =
+    !activePendingStage ||
+    !activePendingStage.assignedApproverId ||
+    activePendingStage.assignedApproverId === viewerId ||
+    activePendingStage.substituteApproverId === viewerId;
 
   const statusNorm = job.status.toLowerCase();
   const isApproved = statusNorm.includes("approved");
@@ -214,6 +229,50 @@ export function JobApprovalModal({
                 <span>Active Supplier Invoices: <strong>{activeSupplierInvoicesCount}</strong></span>
                 <span>Total Supplier Invoice Amount: <strong>{formatCurrency(activeSupplierInvoicesTotal, { showCurrencyPrefix: true })}</strong></span>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Multi-Stage Workflow Tracker inside Modal */}
+        {currentCycleStages.length > 0 && (
+          <div className="p-3 rounded-xl bg-blue-50/60 border border-blue-200 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-blue-950">
+                Multi-Stage Approval Progress ({currentCycleStages[0]?.workflowName} • Cycle {maxCycle})
+              </span>
+              {activePendingStage && !isAssignedForPendingStage && (
+                <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+                  Assigned to {activePendingStage.assignedApproverName || "Designated Approver"}
+                  {activePendingStage.substituteApproverName
+                    ? ` (Sub: ${activePendingStage.substituteApproverName})`
+                    : ""}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              {currentCycleStages.map((st) => (
+                <div
+                  key={st.id}
+                  className={`p-2 rounded-lg border text-[11px] ${
+                    st.status === "APPROVED"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                      : st.status === "PENDING"
+                      ? "bg-white border-blue-400 ring-1 ring-blue-200 text-slate-900"
+                      : st.status === "REJECTED"
+                      ? "bg-rose-50 border-rose-200 text-rose-900"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 font-bold">
+                    <span>Stage {st.stageNumber}: {st.stageName}</span>
+                    <span>{st.status}</span>
+                  </div>
+                  <div className="text-[10px] mt-0.5 opacity-80">
+                    Approver: {st.assignedApproverName || "Any"}
+                    {st.actualReviewerName ? ` • Signed: ${st.actualReviewerName}` : ""}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -585,32 +644,41 @@ export function JobApprovalModal({
             {isPending && (
               <span className="text-amber-700 font-semibold flex items-center gap-1">
                 <Clock className="h-3.5 w-3.5" />
-                Awaiting managerial authorization.
+                {activePendingStage
+                  ? `Stage ${activePendingStage.stageNumber}: ${activePendingStage.stageName} awaiting ${activePendingStage.assignedApproverName || "authorization"}.`
+                  : "Awaiting managerial authorization."}
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-2">
-            {canApprove && isPending && !actionConfirm && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setActionConfirm("REJECT")}
-                  className="px-3.5 py-1.5 rounded-lg border border-rose-300 bg-white text-rose-700 hover:bg-rose-50 font-semibold text-xs transition-colors flex items-center gap-1.5"
-                >
-                  <XCircle className="h-3.5 w-3.5" />
-                  <span>Reject</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActionConfirm("APPROVE")}
-                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-2xs flex items-center gap-1.5"
-                >
-                  <CheckCircle className="h-3.5 w-3.5" />
-                  <span>Approve Job</span>
-                </button>
-              </>
-            )}
+            {(canApprove || isAssignedForPendingStage) &&
+              isPending &&
+              !actionConfirm &&
+              isAssignedForPendingStage && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActionConfirm("REJECT")}
+                    className="px-3.5 py-1.5 rounded-lg border border-rose-300 bg-white text-rose-700 hover:bg-rose-50 font-semibold text-xs transition-colors flex items-center gap-1.5"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    <span>Reject</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActionConfirm("APPROVE")}
+                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-2xs flex items-center gap-1.5"
+                  >
+                    <CheckCircle className="h-3.5 w-3.5" />
+                    <span>
+                      {activePendingStage
+                        ? `Approve Stage ${activePendingStage.stageNumber}`
+                        : "Approve Job"}
+                    </span>
+                  </button>
+                </>
+              )}
 
             {isAdmin && isApproved && isApprovalLocked && !actionConfirm && (
               <div className="relative group inline-block">

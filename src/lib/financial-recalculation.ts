@@ -9,6 +9,7 @@ export interface JobFinancialSnapshot {
   originalEstimatedJobCost: number;
   totalSupplierCost: number;
   additionalExpensesTotal: number;
+  iouExpensesTotal: number;
   otherCosts: number;
   totalActualCost: number;
   costDifference: number;
@@ -21,6 +22,7 @@ export interface JobFinancialSnapshot {
   isBudgetExceeded: boolean;
   activeSupplierInvoicesCount: number;
   activeAdditionalExpensesCount: number;
+  approvedIouExpensesCount: number;
   supplierPaidAmount: number;
   supplierOutstandingBalance: number;
   poCommitments?: {
@@ -139,6 +141,43 @@ export async function recalculateJobFinances(
     });
   }
 
+  let iouSettlementExpenses: any[] = [];
+  if ((client as any).iouSettlementExpenseItem) {
+    iouSettlementExpenses = await (client as any).iouSettlementExpenseItem.findMany({
+      where: {
+        jobId,
+        status: "ACTIVE",
+        settlement: {
+          deletedAt: null,
+          status: "APPROVED",
+        },
+      },
+      select: {
+        id: true,
+        settlementId: true,
+        jobCostItemId: true,
+        isUnbudgeted: true,
+        componentName: true,
+        expenseClassification: true,
+        description: true,
+        expenseDate: true,
+        amount: true,
+        status: true,
+        settlement: {
+          select: {
+            id: true,
+            settlementNumber: true,
+            status: true,
+            deletedAt: true,
+            iouId: true,
+            iou: { select: { iouNumber: true } },
+            employee: { select: { name: true } },
+          },
+        },
+      },
+    });
+  }
+
   const approvedRevenue =
     job.grandTotal && Number(job.grandTotal) > 0
       ? job.grandTotal
@@ -150,6 +189,7 @@ export async function recalculateJobFinances(
     costItems: job.costItems || [],
     supplierInvoices: job.supplierInvoices || [],
     additionalExpenses,
+    iouSettlementExpenses,
   });
 
   // Separate Purchase Order commitment summary (strictly informational, excluded from actual P&L expenses)
@@ -177,6 +217,7 @@ export async function recalculateJobFinances(
     originalEstimatedJobCost: analysis.overview.originalEstimatedJobCost,
     totalSupplierCost: analysis.overview.totalSupplierCost,
     additionalExpensesTotal: analysis.overview.additionalExpensesTotal,
+    iouExpensesTotal: analysis.overview.iouExpensesTotal,
     otherCosts: analysis.overview.otherCosts,
     totalActualCost: analysis.overview.totalActualCost,
     costDifference: analysis.overview.costDifference,
@@ -189,6 +230,7 @@ export async function recalculateJobFinances(
     isBudgetExceeded: analysis.overview.isBudgetExceeded,
     activeSupplierInvoicesCount: analysis.overview.supplierInvoicesCount,
     activeAdditionalExpensesCount: analysis.overview.additionalExpensesCount,
+    approvedIouExpensesCount: analysis.overview.iouExpensesCount,
     supplierPaidAmount: analysis.overview.supplierPaidAmount,
     supplierOutstandingBalance: analysis.overview.supplierOutstandingBalance,
     poCommitments: {

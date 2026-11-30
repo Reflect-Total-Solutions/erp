@@ -21,6 +21,7 @@ export interface JobFinancialOverviewResult {
   originalEstimatedJobCost: number;
   totalSupplierCost: number;
   additionalExpensesTotal: number;
+  iouExpensesTotal: number;
   otherCosts: number;
   totalActualCost: number;
   costDifference: number;
@@ -33,17 +34,36 @@ export interface JobFinancialOverviewResult {
   isBudgetExceeded: boolean;
   supplierInvoicesCount: number;
   additionalExpensesCount: number;
+  iouExpensesCount: number;
+  iouUnbudgetedTotal: number;
   supplierPaidAmount: number;
   supplierOutstandingBalance: number;
   financialStatus: "High Margin" | "Healthy" | "Low Margin" | "Over Budget" | "N/A";
 }
 
+export interface JobUnbudgetedIouItemRow {
+  expenseItemId: string;
+  settlementId: string;
+  settlementNumber: string;
+  iouId: string;
+  iouNumber: string;
+  employeeName: string;
+  expenseDate: string;
+  componentName: string;
+  expenseClassification?: string | null;
+  description: string;
+  amount: number;
+}
+
 export interface JobCostComparisonResult {
   rows: JobCostComparisonRow[];
   unlinkedItems: JobUnlinkedInvoiceItemRow[];
+  unbudgetedIouItems: JobUnbudgetedIouItemRow[];
   totals: {
     originalJobCost: number;
     actualInvoiceCost: number;
+    actualIouCost: number;
+    totalItemActualCost: number;
     costDifference: number;
     costSaving: number;
     costOverrun: number;
@@ -51,6 +71,7 @@ export interface JobCostComparisonResult {
     paidAllocatedAmount: number;
     outstandingInvoiceAmount: number;
     unlinkedActualCost: number;
+    unbudgetedIouCost: number;
   };
 }
 
@@ -149,12 +170,14 @@ export function computeJobFinancialAnalysis({
   costItems = [],
   supplierInvoices = [],
   additionalExpenses = [],
+  iouSettlementExpenses = [],
 }: {
   approvedJobRevenue: unknown;
   fallbackTotalCost?: unknown;
   costItems?: any[];
   supplierInvoices?: any[];
   additionalExpenses?: any[];
+  iouSettlementExpenses?: any[];
 }): JobFinancialAnalysisResult {
   const revDec = roundFinancial(approvedJobRevenue, 2);
 
@@ -306,20 +329,98 @@ export function computeJobFinancialAnalysis({
   }
   addlExpDec = roundFinancial(addlExpDec, 2);
 
+  // 3B. Approved IOU Settlement Actual Expenses (strictly APPROVED settlements, ACTIVE lines)
+  // Note: IOU cash advances, returns, and reimbursements are NEVER counted here.
+  const approvedIouExpenses = (iouSettlementExpenses || []).filter((item) => {
+    if (!item) return false;
+    if (String(item.status || "ACTIVE").toUpperCase() !== "ACTIVE") return false;
+    if (item.settlement) {
+      if (item.settlement.deletedAt) return false;
+      if (String(item.settlement.status || "").toUpperCase() !== "APPROVED") return false;
+    }
+    return true;
+  });
+
+  let iouExpDec = new Decimal(0);
+  let iouUnbudgetedDec = new Decimal(0);
+  const iouByJobCostItemId = new Map<
+    string,
+    {
+      actualCost: Decimal;
+      linkedSettlements: NonNullable<JobCostComparisonRow["linkedIouSettlements"]>;
+    }
+  >();
+  const unbudgetedIouItems: JobUnbudgetedIouItemRow[] = [];
+
+  for (const item of approvedIouExpenses) {
+    const amt = roundFinancial(item.amount, 2);
+    iouExpDec = iouExpDec.plus(amt);
+
+    const settlementObj = item.settlement || {};
+    const empName =
+      settlementObj.employee?.name ||
+      item.employeeName ||
+      "Employee";
+    const expDateIso = item.expenseDate
+      ? new Date(item.expenseDate).toISOString().split("T")[0]
+      : "";
+
+    if (!item.isUnbudgeted && item.jobCostItemId) {
+      const key = String(item.jobCostItemId);
+      let bucket = iouByJobCostItemId.get(key);
+      if (!bucket) {
+        bucket = { actualCost: new Decimal(0), linkedSettlements: [] };
+        iouByJobCostItemId.set(key, bucket);
+      }
+      bucket.actualCost = bucket.actualCost.plus(amt);
+      bucket.linkedSettlements.push({
+        expenseItemId: String(item.id),
+        settlementId: String(item.settlementId || settlementObj.id || ""),
+        settlementNumber: String(settlementObj.settlementNumber || item.settlementNumber || ""),
+        iouId: String(settlementObj.iouId || settlementObj.iou?.id || item.iouId || ""),
+        iouNumber: String(settlementObj.iou?.iouNumber || item.iouNumber || ""),
+        employeeName: empName,
+        expenseDate: expDateIso,
+        amount: amt.toNumber(),
+      });
+    } else {
+      iouUnbudgetedDec = iouUnbudgetedDec.plus(amt);
+      unbudgetedIouItems.push({
+        expenseItemId: String(item.id),
+        settlementId: String(item.settlementId || settlementObj.id || ""),
+        settlementNumber: String(settlementObj.settlementNumber || item.settlementNumber || ""),
+        iouId: String(settlementObj.iouId || settlementObj.iou?.id || item.iouId || ""),
+        iouNumber: String(settlementObj.iou?.iouNumber || item.iouNumber || ""),
+        employeeName: empName,
+        expenseDate: expDateIso,
+        componentName: String(item.componentName || item.description || "Unbudgeted Expense"),
+        expenseClassification: item.expenseClassification || null,
+        description: String(item.description || item.componentName || ""),
+        amount: amt.toNumber(),
+      });
+    }
+  }
+  iouExpDec = roundFinancial(iouExpDec, 2);
+  iouUnbudgetedDec = roundFinancial(iouUnbudgetedDec, 2);
+
   // 4. Core P&L Aggregates
   const totalActualCostDec = roundFinancial(
-    actualInvoiceCostDec.plus(addlExpDec),
+    actualInvoiceCostDec.plus(addlExpDec).plus(iouExpDec),
+    2
+  );
+  const actualDirectComponentCostDec = roundFinancial(
+    actualInvoiceCostDec.plus(iouExpDec),
     2
   );
   const costDifferenceDec = roundFinancial(
-    origCostDec.minus(actualInvoiceCostDec),
+    origCostDec.minus(actualDirectComponentCostDec),
     2
   );
   const costSavingDec = costDifferenceDec.gt(0)
     ? costDifferenceDec
     : new Decimal(0);
   const costOverrunDec = costDifferenceDec.lt(0)
-    ? roundFinancial(actualInvoiceCostDec.minus(origCostDec), 2)
+    ? roundFinancial(actualDirectComponentCostDec.minus(origCostDec), 2)
     : new Decimal(0);
 
   const remainingBudgetDec = roundFinancial(
@@ -359,29 +460,36 @@ export function computeJobFinancialAnalysis({
 
   // 5. Build JobCostItem comparison rows
   let rowTotalOrig = new Decimal(0);
-  let rowTotalActual = new Decimal(0);
+  let rowTotalActualInv = new Decimal(0);
+  let rowTotalActualIou = new Decimal(0);
+  let rowTotalCombined = new Decimal(0);
   let rowTotalPaid = new Decimal(0);
   let rowTotalOutstanding = new Decimal(0);
 
   const rows: JobCostComparisonRow[] = (costItems || []).map((item: any) => {
     const orig = roundFinancial(item?.totalCost, 2);
     const agg = byJobCostItemId.get(String(item.id));
-    const actual = agg ? roundFinancial(agg.actualCost, 2) : new Decimal(0);
-    const diff = roundFinancial(orig.minus(actual), 2);
+    const iouAgg = iouByJobCostItemId.get(String(item.id));
+    const actualInv = agg ? roundFinancial(agg.actualCost, 2) : new Decimal(0);
+    const actualIou = iouAgg ? roundFinancial(iouAgg.actualCost, 2) : new Decimal(0);
+    const totalItemActual = roundFinancial(actualInv.plus(actualIou), 2);
+    const diff = roundFinancial(orig.minus(totalItemActual), 2);
     const saving = diff.gt(0) ? diff : new Decimal(0);
-    const overrun = diff.lt(0) ? roundFinancial(actual.minus(orig), 2) : new Decimal(0);
+    const overrun = diff.lt(0) ? roundFinancial(totalItemActual.minus(orig), 2) : new Decimal(0);
     const paidAlloc = agg ? roundFinancial(agg.paidAllocated, 2) : new Decimal(0);
     const outAlloc = agg ? roundFinancial(agg.outstandingAllocated, 2) : new Decimal(0);
 
     let varianceStatus: JobCostComparisonRow["varianceStatus"] = "UNINVOICED";
-    if (agg && agg.invoiceIds.size > 0) {
+    if ((agg && agg.invoiceIds.size > 0) || actualIou.gt(0)) {
       if (diff.gt(0)) varianceStatus = "SAVING";
       else if (diff.lt(0)) varianceStatus = "OVERRUN";
       else varianceStatus = "ON_BUDGET";
     }
 
     rowTotalOrig = rowTotalOrig.plus(orig);
-    rowTotalActual = rowTotalActual.plus(actual);
+    rowTotalActualInv = rowTotalActualInv.plus(actualInv);
+    rowTotalActualIou = rowTotalActualIou.plus(actualIou);
+    rowTotalCombined = rowTotalCombined.plus(totalItemActual);
     rowTotalPaid = rowTotalPaid.plus(paidAlloc);
     rowTotalOutstanding = rowTotalOutstanding.plus(outAlloc);
 
@@ -395,16 +503,19 @@ export function computeJobFinancialAnalysis({
       originalQuantity: toDecimal(item.quantity).toNumber(),
       originalRate: roundFinancial(item.rate, 2).toNumber(),
       originalJobCost: orig.toNumber(),
-      actualInvoiceCost: actual.toNumber(),
+      actualInvoiceCost: actualInv.toNumber(),
+      actualIouCost: actualIou.toNumber(),
+      totalItemActualCost: totalItemActual.toNumber(),
       costDifference: diff.toNumber(),
       costSaving: saving.toNumber(),
       costOverrun: overrun.toNumber(),
       varianceStatus,
-      invoicedAmount: actual.toNumber(),
+      invoicedAmount: actualInv.toNumber(),
       paidAllocatedAmount: paidAlloc.toNumber(),
       outstandingInvoiceAmount: outAlloc.toNumber(),
       invoiceCount: agg ? agg.invoiceIds.size : 0,
       linkedInvoices: agg ? agg.linkedInvoices : [],
+      linkedIouSettlements: iouAgg ? iouAgg.linkedSettlements : [],
     };
   });
 
@@ -421,17 +532,21 @@ export function computeJobFinancialAnalysis({
   }
 
   // Total compared cost across ALL cost items + unlinked invoice items equals total active supplier invoice cost
-  const totalComparedActual = roundFinancial(
-    rowTotalActual.plus(unlinkedActualDec),
+  const totalComparedActualInv = roundFinancial(
+    rowTotalActualInv.plus(unlinkedActualDec),
     2
   );
   // If an invoice had totalAmount differing from sum(items), fall back to actualInvoiceCostDec cleanly
-  const finalTotalsActual =
-    activeInvoices.length > 0 ? actualInvoiceCostDec : totalComparedActual;
+  const finalTotalsActualInv =
+    activeInvoices.length > 0 ? actualInvoiceCostDec : totalComparedActualInv;
+  const finalTotalsCombined = roundFinancial(
+    finalTotalsActualInv.plus(iouExpDec),
+    2
+  );
   const finalTotalsOrig =
     rows.length > 0 ? roundFinancial(rowTotalOrig, 2) : origCostDec;
   const finalTotalsDiff = roundFinancial(
-    finalTotalsOrig.minus(finalTotalsActual),
+    finalTotalsOrig.minus(finalTotalsCombined),
     2
   );
 
@@ -441,6 +556,7 @@ export function computeJobFinancialAnalysis({
       originalEstimatedJobCost: origCostDec.toNumber(),
       totalSupplierCost: actualInvoiceCostDec.toNumber(),
       additionalExpensesTotal: addlExpDec.toNumber(),
+      iouExpensesTotal: iouExpDec.toNumber(),
       otherCosts: addlExpDec.toNumber(),
       totalActualCost: totalActualCostDec.toNumber(),
       costDifference: costDifferenceDec.toNumber(),
@@ -455,6 +571,8 @@ export function computeJobFinancialAnalysis({
         : revDec.eq(0) && totalActualCostDec.gt(0),
       supplierInvoicesCount: activeInvoices.length,
       additionalExpensesCount: activeAdditionalExpenses.length,
+      iouExpensesCount: approvedIouExpenses.length,
+      iouUnbudgetedTotal: iouUnbudgetedDec.toNumber(),
       supplierPaidAmount: supplierPaidDec.toNumber(),
       supplierOutstandingBalance: supplierOutstandingDec.toNumber(),
       financialStatus,
@@ -462,18 +580,22 @@ export function computeJobFinancialAnalysis({
     comparison: {
       rows,
       unlinkedItems,
+      unbudgetedIouItems,
       totals: {
         originalJobCost: finalTotalsOrig.toNumber(),
-        actualInvoiceCost: finalTotalsActual.toNumber(),
+        actualInvoiceCost: finalTotalsActualInv.toNumber(),
+        actualIouCost: iouExpDec.toNumber(),
+        totalItemActualCost: finalTotalsCombined.toNumber(),
         costDifference: finalTotalsDiff.toNumber(),
         costSaving: finalTotalsDiff.gt(0) ? finalTotalsDiff.toNumber() : 0,
         costOverrun: finalTotalsDiff.lt(0)
-          ? roundFinancial(finalTotalsActual.minus(finalTotalsOrig), 2).toNumber()
+          ? roundFinancial(finalTotalsCombined.minus(finalTotalsOrig), 2).toNumber()
           : 0,
-        invoicedAmount: finalTotalsActual.toNumber(),
+        invoicedAmount: finalTotalsActualInv.toNumber(),
         paidAllocatedAmount: supplierPaidDec.toNumber(),
         outstandingInvoiceAmount: supplierOutstandingDec.toNumber(),
         unlinkedActualCost: roundFinancial(unlinkedActualDec, 2).toNumber(),
+        unbudgetedIouCost: iouUnbudgetedDec.toNumber(),
       },
     },
   };

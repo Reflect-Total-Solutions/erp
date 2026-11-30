@@ -36,6 +36,7 @@ interface ProfitLossSummaryState {
   totalOriginalEstimatedCost: number;
   totalSupplierCost: number;
   totalAdditionalExpenses: number;
+  totalIouExpenses?: number;
   totalActualCost: number;
   totalCostDifference: number;
   totalCostSaving: number;
@@ -73,6 +74,7 @@ const DEFAULT_SUMMARY: ProfitLossSummaryState = {
   totalOriginalEstimatedCost: 0,
   totalSupplierCost: 0,
   totalAdditionalExpenses: 0,
+  totalIouExpenses: 0,
   totalActualCost: 0,
   totalCostDifference: 0,
   totalCostSaving: 0,
@@ -458,6 +460,14 @@ export function ProfitLossView() {
         </span>
       </td>
 
+      {/* IOU Settlement Expenses */}
+      <td className="py-3 px-2.5 text-right font-mono text-indigo-700 whitespace-nowrap">
+        <div>{formatCurrency(j.iouExpenses || 0)}</div>
+        <span className="text-[10px] text-slate-400">
+          {j.iouExpensesCount || 0} exp.
+        </span>
+      </td>
+
       {/* Total Actual Expenses */}
       <td className="py-3 px-2.5 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
         {formatCurrency(j.totalActualCost)}
@@ -615,8 +625,8 @@ export function ProfitLossView() {
         <div>
           <span className="font-bold">Accounting &amp; Profitability Basis:</span>
           <p className="text-[11px] text-blue-800 mt-0.5 leading-relaxed">
-            <strong>Total Actual Expenses</strong> = Active Supplier Invoices + Active Additional Expenses.{" "}
-            <strong>Gross Profit</strong> = Approved Job Revenue − Total Actual Expenses. Cost Savings (Original Cost − Actual Supplier Cost) measure procurement efficiency and are never added to Gross Profit. Purchase Orders (commitments) and cash Supplier Payments (payables settlement) do not inflate or reduce expenses.
+            <strong>Total Actual Expenses</strong> = Active Supplier Invoices + Active Additional Expenses + Approved IOU Settlement Expenses.{" "}
+            <strong>Gross Profit</strong> = Approved Job Revenue − Total Actual Expenses. Cost Savings (Original Cost − Actual Supplier Cost) measure procurement efficiency and are never added to Gross Profit. Purchase Orders (commitments), cash Supplier Payments, unapproved IOU advances, IOU returns, and IOU reimbursements do not inflate or duplicate Job expenses.
           </p>
         </div>
       </div>
@@ -717,6 +727,9 @@ export function ProfitLossView() {
                 </div>
                 <div>
                   Additional Exp: {formatCurrency(summary.totalAdditionalExpenses)}
+                </div>
+                <div>
+                  IOU Settlement Exp: {formatCurrency(summary.totalIouExpenses || 0)}
                 </div>
               </div>
             </div>
@@ -939,6 +952,7 @@ export function ProfitLossView() {
                     <th className="py-3 px-2.5 text-right">Orig. Est. Cost</th>
                     <th className="py-3 px-2.5 text-right">Supplier Inv.</th>
                     <th className="py-3 px-2.5 text-right">Add&apos;l Exp.</th>
+                    <th className="py-3 px-2.5 text-right">IOU Exp.</th>
                     <th className="py-3 px-2.5 text-right">Total Actual</th>
                     <th className="py-3 px-2.5 text-right">Cost Saving</th>
                     <th className="py-3 px-2.5 text-right">Cost Overrun</th>
@@ -954,7 +968,7 @@ export function ProfitLossView() {
                   {paginatedJobs.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={13}
+                        colSpan={14}
                         className="py-12 text-center text-slate-400"
                       >
                         <Briefcase className="h-10 w-10 text-slate-300 stroke-[1.5] mx-auto mb-2" />
@@ -1001,6 +1015,9 @@ export function ProfitLossView() {
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
                         {formatCurrency(summary.totalAdditionalExpenses)}
+                      </td>
+                      <td className="py-3 px-2.5 text-right font-mono text-indigo-700 whitespace-nowrap">
+                        {formatCurrency(summary.totalIouExpenses || 0)}
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
                         {formatCurrency(summary.totalActualCost)}

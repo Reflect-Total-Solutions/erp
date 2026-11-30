@@ -84,6 +84,21 @@ export function StatusBadge({ status }: { status: JobStatus | InvoiceStatus | Ex
   if (norm === "paid") {
     return <Badge variant="success">Paid</Badge>;
   }
+  if (norm === "submitted") {
+    return <Badge variant="info">Submitted</Badge>;
+  }
+  if (norm === "partially_settled" || norm === "partially settled") {
+    return <Badge variant="warning">Partially Settled</Badge>;
+  }
+  if (norm === "awaiting_reimbursement" || norm === "awaiting reimbursement") {
+    return <Badge variant="info">Awaiting Reimbursement</Badge>;
+  }
+  if (norm === "settled") {
+    return <Badge variant="success">Settled</Badge>;
+  }
+  if (norm === "recorded") {
+    return <Badge variant="success">Recorded</Badge>;
+  }
   if (norm === "draft") {
     return <Badge variant="neutral">Draft</Badge>;
   }

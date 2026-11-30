@@ -381,6 +381,38 @@ export async function POST(
           { status: 409 }
         );
       }
+
+      // Also check submitted/approved IOU Settlement receipts to prevent double counting
+      if ((db as any).iouSettlementExpenseItem) {
+        const iouMatch = await (db as any).iouSettlementExpenseItem.findFirst({
+          where: {
+            jobId: id,
+            status: "ACTIVE",
+            receiptNumber: { equals: paymentReference, mode: "insensitive" },
+            settlement: {
+              deletedAt: null,
+              status: { in: ["SUBMITTED", "APPROVED"] },
+            },
+          },
+          select: {
+            id: true,
+            amount: true,
+            settlement: { select: { settlementNumber: true } },
+          },
+        });
+        if (iouMatch && roundFinancial(iouMatch.amount, 2).eq(amountDec)) {
+          return NextResponse.json(
+            {
+              success: false,
+              doubleCountBlocked: true,
+              error: `Reference "${paymentReference}" (LKR ${amountDec.toFixed(
+                2
+              )}) is already recorded under IOU Settlement ${iouMatch.settlement?.settlementNumber || ""}. Duplicate entry blocked to prevent double counting.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
     }
 
     if (supplierId && !confirmNotDuplicateInvoice) {

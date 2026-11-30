@@ -1,0 +1,654 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getPrisma } from "@/lib/prisma";
+import { getSession } from "@/lib/auth";
+import { checkSessionPermission } from "@/lib/permissions";
+import { logAuditEvent } from "@/lib/audit";
+import { Decimal, roundFinancial } from "@/lib/financial";
+import { parseDateKeyToUtcMidnight, toDateKey } from "@/lib/supplier-payment-date";
+import {
+  IOU_SETTLEMENTS_BUCKET,
+  cleanupOrphanedStorageFiles,
+} from "@/lib/supabase";
+import { iouSettlementUpdateSchema } from "@/lib/validations/iou";
+import { computeSettlementLineAmount } from "@/lib/iou-calculations";
+import {
+  canUserAccessSettlementRecord,
+  checkIouExpenseDuplicateRisks,
+  getJobCostItemsWithSettlementStatus,
+  recalculateIouFinancesTx,
+  serializeIouSettlement,
+} from "@/lib/iou-helpers";
+import { syncSettlementAdditionalApprovalsTx } from "@/lib/additional-approval-helpers";
+import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
+
+// GET /api/iou-settlements/[id]
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json({ success: false, error: "Unauthorized access." }, { status: 401 });
+  }
+
+  const { id } = await params;
+
+  try {
+    const db = getPrisma();
+    const settlement = await (db.iouSettlement as any).findFirst({
+      where: { id, deletedAt: null },
+      include: {
+        iou: {
+          include: {
+            requestedBy: { select: { id: true, name: true, email: true } },
+            settlements: {
+              where: { deletedAt: null },
+              select: { id: true, settlementNumber: true, status: true, totalExpenseAmount: true },
+            },
+            returns: { where: { status: "RECORDED" } },
+            reimbursements: { orderBy: { createdAt: "desc" } },
+            requestedComponents: {
+              orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
+            },
+          },
+        },
+        job: {
+          select: {
+            id: true,
+            jobCode: true,
+            name: true,
+            clientName: true,
+            status: true,
+            date: true,
+          },
+        },
+        employee: { select: { id: true, name: true, email: true } },
+        createdBy: { select: { id: true, name: true } },
+        submittedBy: { select: { id: true, name: true } },
+        approvedBy: { select: { id: true, name: true } },
+        rejectedBy: { select: { id: true, name: true } },
+        cancelledBy: { select: { id: true, name: true } },
+        items: {
+          orderBy: { rowNumber: "asc" },
+          include: {
+            attachments: {
+              where: { deletedAt: null },
+              include: { uploadedBy: { select: { id: true, name: true } } },
+            },
+          },
+        },
+        attachments: {
+          where: { deletedAt: null },
+          include: { uploadedBy: { select: { id: true, name: true } } },
+        },
+        auditLogs: {
+          orderBy: { createdAt: "desc" },
+          include: { user: { select: { id: true, name: true, email: true } } },
+        },
+        additionalApprovals: {
+          orderBy: { createdAt: "asc" },
+          include: { decidedBy: { select: { id: true, name: true } } },
+        },
+      },
+    });
+
+    if (!settlement) {
+      return NextResponse.json({ success: false, error: "Settlement not found." }, { status: 404 });
+    }
+
+    const accessCheck = await canUserAccessSettlementRecord(session, settlement, "view");
+    if (!accessCheck.allowed) {
+      return NextResponse.json(
+        { success: false, error: accessCheck.reason || "Forbidden." },
+        { status: 403 }
+      );
+    }
+
+    const jobComponents = await getJobCostItemsWithSettlementStatus(
+      settlement.jobId,
+      settlement.id,
+      db
+    );
+
+    const dynWf = await db.approvalWorkflow.findFirst({
+      where: {
+        moduleKey: "iouSettlements",
+        operationKey: "IOU_SETTLEMENT_APPROVAL",
+        recordId: settlement.id,
+      },
+      orderBy: { cycleNumber: "desc" },
+      include: WORKFLOW_DETAIL_INCLUDE,
+    });
+
+    return NextResponse.json({
+      success: true,
+      data: {
+        ...serializeIouSettlement(settlement),
+        dynamicApprovalWorkflow: dynWf ? serializeApprovalWorkflow(dynWf) : null,
+      },
+      jobComponents: jobComponents
+        ? { job: jobComponents.job, categories: jobComponents.categories }
+        : null,
+    });
+  } catch (err: any) {
+    console.error(`GET /api/iou-settlements/${id} error:`, err);
+    return NextResponse.json(
+      { success: false, error: err?.message || "Failed to fetch settlement." },
+      { status: 500 }
+    );
+  }
+}
+
+// PATCH /api/iou-settlements/[id]
+// Edits DRAFT/REJECTED settlements directly, OR edits an APPROVED settlement with mandatory
+// `reapprovalReason`, moving it back to SUBMITTED and recalculating Job P&L & IOU balances.
+export async function PATCH(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json({ success: false, error: "Unauthorized access." }, { status: 401 });
+  }
+
+  const { id } = await params;
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ success: false, error: "Invalid JSON body." }, { status: 400 });
+  }
+
+  const parsed = iouSettlementUpdateSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { success: false, error: "Validation failed.", issues: parsed.error.flatten().fieldErrors },
+      { status: 422 }
+    );
+  }
+
+  const { settlementDate, notes, reapprovalReason, confirmNotDuplicate, submitImmediately, items } =
+    parsed.data;
+
+  const dk = toDateKey(settlementDate);
+  const settlementDateObj = parseDateKeyToUtcMidnight(dk);
+  if (!settlementDateObj) {
+    return NextResponse.json(
+      { success: false, error: "Valid settlement date (YYYY-MM-DD) is required." },
+      { status: 422 }
+    );
+  }
+
+  try {
+    const db = getPrisma();
+    const existing = await (db.iouSettlement as any).findFirst({
+      where: { id, deletedAt: null },
+      include: {
+        iou: { select: { id: true, iouNumber: true, requestedById: true } },
+        job: {
+          select: {
+            id: true,
+            jobCode: true,
+            costItems: {
+              select: { id: true, categoryId: true, description: true, category: { select: { name: true } } },
+            },
+          },
+        },
+        items: { orderBy: { rowNumber: "asc" } },
+      },
+    });
+
+    if (!existing) {
+      return NextResponse.json({ success: false, error: "Settlement not found." }, { status: 404 });
+    }
+
+    const accessCheck = await canUserAccessSettlementRecord(session, existing, "edit");
+    if (!accessCheck.allowed) {
+      return NextResponse.json(
+        { success: false, error: accessCheck.reason || "Forbidden." },
+        { status: 403 }
+      );
+    }
+
+    const prevStatus = String(existing.status).toUpperCase();
+    if (prevStatus === "CANCELLED") {
+      return NextResponse.json(
+        { success: false, error: "Cancelled settlements cannot be edited." },
+        { status: 422 }
+      );
+    }
+
+    const wasApproved = prevStatus === "APPROVED";
+    const trimmedReapprovalReason = (reapprovalReason || "").trim();
+    if (wasApproved && trimmedReapprovalReason.length < 3) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Editing an Approved settlement requires a mandatory reason (min 3 characters) and triggers re-approval.",
+        },
+        { status: 422 }
+      );
+    }
+
+    const jobCostItemMap = new Map<string, any>();
+    for (const ci of existing.job?.costItems || []) {
+      jobCostItemMap.set(ci.id, ci);
+    }
+
+    let totalExpenseDec = new Decimal(0);
+    const normalizedItems: any[] = [];
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const rawItem = items[idx];
+      const rowNumber = idx + 1;
+      const expDateKey = toDateKey(rawItem.expenseDate);
+      const expDateObj = parseDateKeyToUtcMidnight(expDateKey);
+      if (!expDateObj) {
+        return NextResponse.json(
+          { success: false, error: `Line #${rowNumber}: Valid expense date is required.` },
+          { status: 422 }
+        );
+      }
+
+      const amtDec = computeSettlementLineAmount({
+        quantity: rawItem.quantity,
+        unitPrice: rawItem.unitPrice,
+        amount: rawItem.amount,
+      });
+      if (amtDec.lte(0)) {
+        return NextResponse.json(
+          { success: false, error: `Line #${rowNumber}: Amount must be greater than 0.00.` },
+          { status: 422 }
+        );
+      }
+
+      let resolvedCategoryId = rawItem.jobCostCategoryId || null;
+      let resolvedCategoryName = rawItem.jobCostCategoryName || null;
+      let resolvedCostItemId = rawItem.jobCostItemId || null;
+      let resolvedComponentName = rawItem.componentName.trim();
+
+      if (!rawItem.isUnbudgeted) {
+        if (!resolvedCostItemId || !jobCostItemMap.has(resolvedCostItemId)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Line #${rowNumber}: Selected Job cost component does not belong to Job ${existing.job?.jobCode}.`,
+            },
+            { status: 422 }
+          );
+        }
+        const matched = jobCostItemMap.get(resolvedCostItemId);
+        resolvedCategoryId = matched.categoryId || resolvedCategoryId;
+        resolvedCategoryName = matched.category?.name || resolvedCategoryName;
+        resolvedComponentName = matched.description || resolvedComponentName;
+      } else {
+        resolvedCostItemId = null;
+        resolvedCategoryId = null;
+      }
+
+      totalExpenseDec = totalExpenseDec.plus(amtDec);
+      normalizedItems.push({
+        id: rawItem.id,
+        rowNumber,
+        expenseDateObj: expDateObj,
+        expenseDateKey: expDateKey!,
+        isUnbudgeted: Boolean(rawItem.isUnbudgeted),
+        jobCostCategoryId: resolvedCategoryId,
+        jobCostCategoryName: resolvedCategoryName,
+        jobCostItemId: resolvedCostItemId,
+        componentName: resolvedComponentName,
+        expenseClassification: rawItem.expenseClassification || null,
+        description: rawItem.description.trim(),
+        vendorName: rawItem.vendorName?.trim() || null,
+        receiptNumber: rawItem.receiptNumber?.trim() || null,
+        quantity:
+          rawItem.quantity !== null && rawItem.quantity !== undefined
+            ? roundFinancial(rawItem.quantity, 4).toFixed(4)
+            : null,
+        unit: rawItem.unit?.trim() || null,
+        unitPrice:
+          rawItem.unitPrice !== null && rawItem.unitPrice !== undefined
+            ? roundFinancial(rawItem.unitPrice, 2).toFixed(2)
+            : null,
+        amountDec: amtDec,
+        notes: rawItem.notes?.trim() || null,
+      });
+    }
+
+    totalExpenseDec = roundFinancial(totalExpenseDec, 2);
+
+    const dupCheck = await checkIouExpenseDuplicateRisks({
+      jobId: existing.jobId,
+      items: normalizedItems.map((ni) => ({
+        rowNumber: ni.rowNumber,
+        receiptNumber: ni.receiptNumber,
+        vendorName: ni.vendorName,
+        description: ni.description,
+        expenseDate: ni.expenseDateKey,
+        amount: ni.amountDec.toNumber(),
+      })),
+      excludeSettlementId: id,
+      confirmNotDuplicate,
+      client: db,
+    });
+
+    if (dupCheck.blockedError) {
+      return NextResponse.json(
+        { success: false, doubleCountBlocked: true, error: dupCheck.blockedError },
+        { status: 409 }
+      );
+    }
+    if (dupCheck.requiresConfirmation) {
+      return NextResponse.json(
+        { success: false, requiresConfirmation: true, error: dupCheck.warningMessage },
+        { status: 409 }
+      );
+    }
+
+    const nextStatus = wasApproved
+      ? "SUBMITTED"
+      : submitImmediately
+      ? "SUBMITTED"
+      : prevStatus === "REJECTED"
+      ? "DRAFT"
+      : prevStatus;
+
+    if (nextStatus === "SUBMITTED" && !wasApproved) {
+      const canSubmit = await checkSessionPermission(session, "iouSettlements", "submit");
+      if (!canSubmit) {
+        return NextResponse.json(
+          { success: false, error: "Forbidden: You do not have permission to submit settlements." },
+          { status: 403 }
+        );
+      }
+    }
+
+    const prevSnapshot = {
+      status: existing.status,
+      settlementDate: toDateKey(existing.settlementDate),
+      totalExpenseAmount: Number(existing.totalExpenseAmount),
+      notes: existing.notes,
+      items: (existing.items || []).map((i: any) => ({
+        id: i.id,
+        componentName: i.componentName,
+        isUnbudgeted: i.isUnbudgeted,
+        description: i.description,
+        amount: Number(i.amount),
+      })),
+    };
+
+    const updated = await db.$transaction(async (tx) => {
+      // Preserve existing attachments on retained line IDs; only delete removed items
+      const incomingIds = new Set(
+        normalizedItems.map((ni) => ni.id).filter((v): v is string => Boolean(v))
+      );
+      const removedItemIds = (existing.items || [])
+        .map((it: any) => it.id)
+        .filter((itemId: string) => !incomingIds.has(itemId));
+
+      if (removedItemIds.length > 0) {
+        // Delete attachments tied to removed lines from DB (storage cleanup handled post-tx if any)
+        await (tx.iouSettlementAttachment as any).updateMany({
+          where: { expenseItemId: { in: removedItemIds } },
+          data: { deletedAt: new Date() },
+        });
+        await (tx.iouSettlementExpenseItem as any).deleteMany({
+          where: { id: { in: removedItemIds } },
+        });
+      }
+
+      for (const ni of normalizedItems) {
+        if (ni.id && (existing.items || []).some((e: any) => e.id === ni.id)) {
+          await (tx.iouSettlementExpenseItem as any).update({
+            where: { id: ni.id },
+            data: {
+              rowNumber: ni.rowNumber,
+              expenseDate: ni.expenseDateObj,
+              isUnbudgeted: ni.isUnbudgeted,
+              jobCostCategoryId: ni.jobCostCategoryId,
+              jobCostCategoryName: ni.jobCostCategoryName,
+              jobCostItemId: ni.jobCostItemId,
+              componentName: ni.componentName,
+              expenseClassification: ni.expenseClassification,
+              description: ni.description,
+              vendorName: ni.vendorName,
+              receiptNumber: ni.receiptNumber,
+              quantity: ni.quantity,
+              unit: ni.unit,
+              unitPrice: ni.unitPrice,
+              amount: ni.amountDec.toFixed(2),
+              notes: ni.notes,
+              status: "ACTIVE",
+            },
+          });
+        } else {
+          await (tx.iouSettlementExpenseItem as any).create({
+            data: {
+              settlementId: id,
+              jobId: existing.jobId,
+              rowNumber: ni.rowNumber,
+              expenseDate: ni.expenseDateObj,
+              isUnbudgeted: ni.isUnbudgeted,
+              jobCostCategoryId: ni.jobCostCategoryId,
+              jobCostCategoryName: ni.jobCostCategoryName,
+              jobCostItemId: ni.jobCostItemId,
+              componentName: ni.componentName,
+              expenseClassification: ni.expenseClassification,
+              description: ni.description,
+              vendorName: ni.vendorName,
+              receiptNumber: ni.receiptNumber,
+              quantity: ni.quantity,
+              unit: ni.unit,
+              unitPrice: ni.unitPrice,
+              amount: ni.amountDec.toFixed(2),
+              notes: ni.notes,
+              status: "ACTIVE",
+            },
+          });
+        }
+      }
+
+      const now = new Date();
+      await (tx.iouSettlement as any).update({
+        where: { id },
+        data: {
+          settlementDate: settlementDateObj,
+          totalExpenseAmount: totalExpenseDec.toFixed(2),
+          notes: notes ?? null,
+          status: nextStatus,
+          requiresReapproval: wasApproved ? true : existing.requiresReapproval,
+          reapprovalReason: wasApproved ? trimmedReapprovalReason : existing.reapprovalReason,
+          ...(wasApproved
+            ? {
+                approvedById: null,
+                approvedAt: null,
+                submittedById: session.userId,
+                submittedAt: now,
+              }
+            : nextStatus === "SUBMITTED"
+            ? { submittedById: session.userId, submittedAt: now }
+            : {}),
+          updatedById: session.userId,
+        },
+      });
+
+      await (tx.iouSettlementAuditLog as any).create({
+        data: {
+          settlementId: id,
+          iouId: existing.iouId,
+          userId: session.userId,
+          action: wasApproved ? "REAPPROVAL_TRIGGERED" : "EDIT",
+          reason: wasApproved ? trimmedReapprovalReason : null,
+          previousData: prevSnapshot,
+          newData: {
+            status: nextStatus,
+            settlementDate: dk,
+            totalExpenseAmount: totalExpenseDec.toNumber(),
+            itemCount: normalizedItems.length,
+          },
+        },
+      });
+
+      // Immediately recalculate IOU & Job P&L (if it was APPROVED, it is now excluded until re-approved!)
+      await recalculateIouFinancesTx(existing.iouId, tx);
+
+      if (wasApproved) {
+        await syncSettlementAdditionalApprovalsTx(tx, {
+          settlementId: id,
+          actorUserId: session.userId,
+        });
+      }
+
+      return (tx.iouSettlement as any).findUnique({
+        where: { id },
+        include: {
+          iou: {
+            select: {
+              id: true,
+              iouNumber: true,
+              amountIssued: true,
+              totalReturnedAmount: true,
+              remainingBalance: true,
+              reimbursementDue: true,
+            },
+          },
+          job: { select: { id: true, jobCode: true, name: true, clientName: true } },
+          employee: { select: { id: true, name: true, email: true } },
+          items: { orderBy: { rowNumber: "asc" }, include: { attachments: { where: { deletedAt: null } } } },
+          attachments: { where: { deletedAt: null } },
+          auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
+        },
+      });
+    });
+
+    await logAuditEvent({
+      userId: session.userId,
+      action: wasApproved ? "EDIT_APPROVED_IOU_SETTLEMENT_REAPPROVAL" : "EDIT_IOU_SETTLEMENT",
+      resource: "iouSettlements",
+      resourceId: id,
+      details: {
+        settlementNumber: existing.settlementNumber,
+        wasApproved,
+        newStatus: updated.status,
+        totalExpenseAmount: totalExpenseDec.toNumber(),
+      },
+      req,
+    });
+
+    return NextResponse.json({
+      success: true,
+      message: wasApproved
+        ? `Settlement ${existing.settlementNumber} updated and moved to Submitted for re-approval. Job P&L updated.`
+        : `Settlement ${existing.settlementNumber} updated.`,
+      data: serializeIouSettlement(updated),
+    });
+  } catch (err: any) {
+    console.error(`PATCH /api/iou-settlements/${id} error:`, err);
+    return NextResponse.json(
+      { success: false, error: err?.message || "Failed to update settlement." },
+      { status: 500 }
+    );
+  }
+}
+
+// DELETE /api/iou-settlements/[id]
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json({ success: false, error: "Unauthorized access." }, { status: 401 });
+  }
+
+  const { id } = await params;
+
+  try {
+    const db = getPrisma();
+    const existing = await (db.iouSettlement as any).findFirst({
+      where: { id, deletedAt: null },
+      include: {
+        iou: { select: { id: true, requestedById: true } },
+        attachments: { where: { deletedAt: null }, select: { id: true, storagePath: true, bucketName: true } },
+      },
+    });
+
+    if (!existing) {
+      return NextResponse.json({ success: false, error: "Settlement not found." }, { status: 404 });
+    }
+
+    const canDelete = await checkSessionPermission(session, "iouSettlements", "delete");
+    if (!canDelete) {
+      return NextResponse.json(
+        { success: false, error: "Forbidden: You do not have permission to delete settlements." },
+        { status: 403 }
+      );
+    }
+
+    const vis = await canUserAccessSettlementRecord(session, existing, "delete");
+    if (!vis.allowed) {
+      return NextResponse.json({ success: false, error: vis.reason || "Forbidden." }, { status: 403 });
+    }
+
+    if (!["DRAFT", "REJECTED", "CANCELLED"].includes(String(existing.status).toUpperCase())) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Only DRAFT, REJECTED, or CANCELLED settlements can be deleted (current status: ${existing.status}).`,
+        },
+        { status: 422 }
+      );
+    }
+
+    await db.$transaction(async (tx) => {
+      await (tx.iouSettlement as any).update({
+        where: { id },
+        data: { deletedAt: new Date(), updatedById: session.userId },
+      });
+      await (tx.iouSettlementAttachment as any).updateMany({
+        where: { settlementId: id },
+        data: { deletedAt: new Date() },
+      });
+      await (tx.iouSettlementAuditLog as any).create({
+        data: {
+          settlementId: id,
+          iouId: existing.iouId,
+          userId: session.userId,
+          action: "SOFT_DELETE",
+          previousData: { status: existing.status },
+          newData: { deletedAt: new Date().toISOString() },
+        },
+      });
+      await recalculateIouFinancesTx(existing.iouId, tx);
+    });
+
+    const storagePaths = (existing.attachments || [])
+      .map((a: any) => a.storagePath)
+      .filter(Boolean);
+    if (storagePaths.length > 0) {
+      cleanupOrphanedStorageFiles(storagePaths, IOU_SETTLEMENTS_BUCKET).catch(() => {});
+    }
+
+    await logAuditEvent({
+      userId: session.userId,
+      action: "DELETE_IOU_SETTLEMENT",
+      resource: "iouSettlements",
+      resourceId: id,
+      details: { settlementNumber: existing.settlementNumber },
+      req,
+    });
+
+    return NextResponse.json({
+      success: true,
+      message: `Settlement ${existing.settlementNumber} deleted.`,
+    });
+  } catch (err: any) {
+    console.error(`DELETE /api/iou-settlements/${id} error:`, err);
+    return NextResponse.json(
+      { success: false, error: err?.message || "Failed to delete settlement." },
+      { status: 500 }
+    );
+  }
+}

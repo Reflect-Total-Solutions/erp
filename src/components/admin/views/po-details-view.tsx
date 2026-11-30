@@ -37,6 +37,7 @@ import {
   PreviewableAttachment,
 } from "@/components/admin/modals/attachment-preview-modal";
 import { ViewSupplierInvoiceModal } from "@/components/admin/modals/view-supplier-invoice-modal";
+import { ApprovalWorkflowTracker } from "@/components/admin/approvals/approval-workflow-tracker";
 import { formatCurrency, roundFinancial } from "@/lib/financial";
 import { getFileCategory } from "@/lib/file-validation";
 import { PurchaseOrder, PurchaseOrderSettings } from "@/types/admin";
@@ -417,6 +418,26 @@ export function PoDetailsView({ poId }: PoDetailsViewProps) {
             <strong>Budget Override Approved:</strong> {po.budgetOverrideReason}
           </span>
         </div>
+      )}
+
+      {(po as any).dynamicApprovalWorkflow && (
+        <ApprovalWorkflowTracker
+          workflow={(po as any).dynamicApprovalWorkflow}
+          currentUserId={activeUserId || currentUserId}
+          canApprovePerm={
+            canApprove || can("approvalStages", "approveAssignedStage")
+          }
+          canRejectPerm={
+            canReject || can("approvalStages", "rejectAssignedStage")
+          }
+          onActionCompleted={() => {
+            showToast("PO Approval Updated", "Stage decision recorded.", "success");
+            void loadPo();
+            void refreshJobs();
+          }}
+          showRecordLink={false}
+          title={`PO Approval — ${(po as any).dynamicApprovalWorkflow.templateName}`}
+        />
       )}
 
       {/* KPI Summary Strip */}

@@ -27,6 +27,7 @@ export interface ProfitLossReportResult {
     originalEstimatedCost: number;
     totalSupplierCost: number;
     additionalExpenses: number;
+    iouExpenses: number;
     otherCosts: number;
     totalActualCost: number;
     costDifference: number;
@@ -37,6 +38,10 @@ export interface ProfitLossReportResult {
     financialStatus: "High Margin" | "Healthy" | "Low Margin" | "Over Budget" | "N/A";
     supplierInvoicesCount: number;
     additionalExpensesCount: number;
+    iouExpensesCount: number;
+    approvedOverrunAdditionalCost: number;
+    pendingOverrunAdditionalCost: number;
+    rejectedOverrunAdditionalCost: number;
     supplierPaidAmount: number;
     supplierOutstandingBalance: number;
     createdById?: string | null;
@@ -60,6 +65,18 @@ export interface ProfitLossReportResult {
       paymentReference: string;
       amount: number;
     }>;
+    iouExpensesBreakdown: Array<{
+      expenseDate: string;
+      iouNumber: string;
+      settlementNumber: string;
+      employeeName: string;
+      componentName: string;
+      isUnbudgeted: boolean;
+      description: string;
+      vendorName: string;
+      receiptNumber: string;
+      amount: number;
+    }>;
   }>;
   summary: {
     totalJobsCount: number;
@@ -67,6 +84,10 @@ export interface ProfitLossReportResult {
     totalOriginalEstimatedCost: number;
     totalSupplierCost: number;
     totalAdditionalExpenses: number;
+    totalIouExpenses: number;
+    totalApprovedOverrunAdditionalCost: number;
+    totalPendingOverrunAdditionalCost: number;
+    totalRejectedOverrunAdditionalCost: number;
     totalActualCost: number;
     totalCostDifference: number;
     totalCostSaving: number;
@@ -263,30 +284,86 @@ export async function generateProfitLossReport(
     },
   });
 
-  // Fetch active Additional Job Expenses for all matched jobs in one indexed query
+  // Fetch active Additional Job Expenses and Approved IOU Settlement Expenses in parallel
   const jobIds = jobs.map((j: any) => j.id);
   const expensesByJob = new Map<string, any[]>();
-  if (jobIds.length > 0 && (prisma as any).jobAdditionalExpense) {
-    const expenseRows = await (prisma as any).jobAdditionalExpense.findMany({
-      where: {
-        jobId: { in: jobIds },
-        status: "ACTIVE",
-        linkedSupplierInvoiceId: null,
-      },
-      orderBy: { expenseDate: "desc" },
-      include: {
-        supplier: { select: { name: true } },
-      },
-    });
+  const iouExpensesByJob = new Map<string, any[]>();
+  const overrunApprovalsByJob = new Map<string, any[]>();
+  if (jobIds.length > 0) {
+    const [expenseRows, iouExpenseRows, overrunRows] = await Promise.all([
+      (prisma as any).jobAdditionalExpense
+        ? (prisma as any).jobAdditionalExpense.findMany({
+            where: {
+              jobId: { in: jobIds },
+              status: "ACTIVE",
+              linkedSupplierInvoiceId: null,
+            },
+            orderBy: { expenseDate: "desc" },
+            include: {
+              supplier: { select: { name: true } },
+            },
+          })
+        : Promise.resolve([]),
+      (prisma as any).iouSettlementExpenseItem
+        ? (prisma as any).iouSettlementExpenseItem.findMany({
+            where: {
+              jobId: { in: jobIds },
+              status: "ACTIVE",
+              settlement: {
+                deletedAt: null,
+                status: "APPROVED",
+              },
+            },
+            orderBy: { expenseDate: "desc" },
+            include: {
+              settlement: {
+                select: {
+                  id: true,
+                  settlementNumber: true,
+                  status: true,
+                  deletedAt: true,
+                  iouId: true,
+                  iou: { select: { iouNumber: true } },
+                  employee: { select: { name: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      (prisma as any).additionalCostApproval
+        ? (prisma as any).additionalCostApproval.findMany({
+            where: { jobId: { in: jobIds } },
+            select: {
+              jobId: true,
+              status: true,
+              additionalAmountRequested: true,
+              approvedAdditionalAmount: true,
+              rejectedAdditionalAmount: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
     for (const exp of expenseRows) {
       const list = expensesByJob.get(exp.jobId) || [];
       list.push(exp);
       expensesByJob.set(exp.jobId, list);
     }
+    for (const iExp of iouExpenseRows) {
+      const list = iouExpensesByJob.get(iExp.jobId) || [];
+      list.push(iExp);
+      iouExpensesByJob.set(iExp.jobId, list);
+    }
+    for (const ovRow of overrunRows) {
+      const list = overrunApprovalsByJob.get(ovRow.jobId) || [];
+      list.push(ovRow);
+      overrunApprovalsByJob.set(ovRow.jobId, list);
+    }
   }
 
   const allComputed = jobs.map((job: any) => {
     const jobExpenses = expensesByJob.get(job.id) || [];
+    const jobIouExpenses = iouExpensesByJob.get(job.id) || [];
     const approvedRev =
       job.grandTotal && Number(job.grandTotal) > 0
         ? job.grandTotal
@@ -298,6 +375,7 @@ export async function generateProfitLossReport(
       costItems: job.costItems || [],
       supplierInvoices: job.supplierInvoices || [],
       additionalExpenses: jobExpenses,
+      iouSettlementExpenses: jobIouExpenses,
     });
 
     const ov = analysis.overview;
@@ -338,6 +416,21 @@ export async function generateProfitLossReport(
       amount: roundFinancial(e.amount, 2).toNumber(),
     }));
 
+    const iouExpensesBreakdown = jobIouExpenses.map((ie: any) => ({
+      expenseDate: ie.expenseDate
+        ? new Date(ie.expenseDate).toISOString().split("T")[0]
+        : "",
+      iouNumber: ie.settlement?.iou?.iouNumber || "—",
+      settlementNumber: ie.settlement?.settlementNumber || "—",
+      employeeName: ie.settlement?.employee?.name || "Employee",
+      componentName: ie.componentName || "—",
+      isUnbudgeted: Boolean(ie.isUnbudgeted),
+      description: ie.description,
+      vendorName: ie.vendorName || "—",
+      receiptNumber: ie.receiptNumber || "—",
+      amount: roundFinancial(ie.amount, 2).toNumber(),
+    }));
+
     return {
       jobId: job.id,
       jobCode: job.jobCode || "NO-CODE",
@@ -351,6 +444,7 @@ export async function generateProfitLossReport(
         : 0,
       totalSupplierCost: canViewActualSupplierCosts ? ov.totalSupplierCost : 0,
       additionalExpenses: ov.additionalExpensesTotal,
+      iouExpenses: ov.iouExpensesTotal,
       otherCosts: ov.additionalExpensesTotal,
       totalActualCost: ov.totalActualCost,
       costDifference:
@@ -366,6 +460,37 @@ export async function generateProfitLossReport(
       financialStatus: ov.financialStatus,
       supplierInvoicesCount: ov.supplierInvoicesCount,
       additionalExpensesCount: ov.additionalExpensesCount,
+      iouExpensesCount: ov.iouExpensesCount,
+      approvedOverrunAdditionalCost: roundFinancial(
+        (overrunApprovalsByJob.get(job.id) || []).reduce(
+          (s: Decimal, row: any) =>
+            ["APPROVED", "PARTIALLY_APPROVED"].includes(row.status)
+              ? s.plus(roundFinancial(row.approvedAdditionalAmount || 0, 2))
+              : s,
+          new Decimal(0)
+        ),
+        2
+      ).toNumber(),
+      pendingOverrunAdditionalCost: roundFinancial(
+        (overrunApprovalsByJob.get(job.id) || []).reduce(
+          (s: Decimal, row: any) =>
+            row.status === "PENDING"
+              ? s.plus(roundFinancial(row.additionalAmountRequested || 0, 2))
+              : s,
+          new Decimal(0)
+        ),
+        2
+      ).toNumber(),
+      rejectedOverrunAdditionalCost: roundFinancial(
+        (overrunApprovalsByJob.get(job.id) || []).reduce(
+          (s: Decimal, row: any) =>
+            ["REJECTED", "PARTIALLY_APPROVED"].includes(row.status)
+              ? s.plus(roundFinancial(row.rejectedAdditionalAmount || 0, 2))
+              : s,
+          new Decimal(0)
+        ),
+        2
+      ).toNumber(),
       supplierPaidAmount: canViewActualSupplierCosts ? ov.supplierPaidAmount : 0,
       supplierOutstandingBalance: canViewActualSupplierCosts
         ? ov.supplierOutstandingBalance
@@ -377,6 +502,7 @@ export async function generateProfitLossReport(
         : "",
       invoiceBreakdown,
       additionalExpensesBreakdown,
+      iouExpensesBreakdown,
     };
   });
 
@@ -408,6 +534,10 @@ export async function generateProfitLossReport(
   let totalOrigEst = new Decimal(0);
   let totalSupCost = new Decimal(0);
   let totalAddlExp = new Decimal(0);
+  let totalIouExp = new Decimal(0);
+  let totalApprovedOverrun = new Decimal(0);
+  let totalPendingOverrun = new Decimal(0);
+  let totalRejectedOverrun = new Decimal(0);
   let totalActual = new Decimal(0);
   let totalPaid = new Decimal(0);
   let totalOutstanding = new Decimal(0);
@@ -419,6 +549,10 @@ export async function generateProfitLossReport(
     totalOrigEst = totalOrigEst.plus(r.originalEstimatedCost || 0);
     totalSupCost = totalSupCost.plus(r.totalSupplierCost || 0);
     totalAddlExp = totalAddlExp.plus(r.additionalExpenses || 0);
+    totalIouExp = totalIouExp.plus(r.iouExpenses || 0);
+    totalApprovedOverrun = totalApprovedOverrun.plus(r.approvedOverrunAdditionalCost || 0);
+    totalPendingOverrun = totalPendingOverrun.plus(r.pendingOverrunAdditionalCost || 0);
+    totalRejectedOverrun = totalRejectedOverrun.plus(r.rejectedOverrunAdditionalCost || 0);
     totalActual = totalActual.plus(r.totalActualCost || 0);
     totalPaid = totalPaid.plus(r.supplierPaidAmount || 0);
     totalOutstanding = totalOutstanding.plus(r.supplierOutstandingBalance || 0);
@@ -430,15 +564,16 @@ export async function generateProfitLossReport(
     }
   }
 
+  const totalDirectCost = roundFinancial(totalSupCost.plus(totalIouExp), 2);
   const totalCostDifference =
     canViewOriginalCosts && canViewActualSupplierCosts
-      ? roundFinancial(totalOrigEst.minus(totalSupCost), 2)
+      ? roundFinancial(totalOrigEst.minus(totalDirectCost), 2)
       : new Decimal(0);
   const totalCostSaving = totalCostDifference.gt(0)
     ? totalCostDifference
     : new Decimal(0);
   const totalCostOverrun = totalCostDifference.lt(0)
-    ? roundFinancial(totalSupCost.minus(totalOrigEst), 2)
+    ? roundFinancial(totalDirectCost.minus(totalOrigEst), 2)
     : new Decimal(0);
 
   const totalGrossProfit = roundFinancial(
@@ -462,6 +597,10 @@ export async function generateProfitLossReport(
       totalOriginalEstimatedCost: roundFinancial(totalOrigEst, 2).toNumber(),
       totalSupplierCost: roundFinancial(totalSupCost, 2).toNumber(),
       totalAdditionalExpenses: roundFinancial(totalAddlExp, 2).toNumber(),
+      totalIouExpenses: roundFinancial(totalIouExp, 2).toNumber(),
+      totalApprovedOverrunAdditionalCost: roundFinancial(totalApprovedOverrun, 2).toNumber(),
+      totalPendingOverrunAdditionalCost: roundFinancial(totalPendingOverrun, 2).toNumber(),
+      totalRejectedOverrunAdditionalCost: roundFinancial(totalRejectedOverrun, 2).toNumber(),
       totalActualCost: roundFinancial(totalActual, 2).toNumber(),
       totalCostDifference: totalCostDifference.toNumber(),
       totalCostSaving: totalCostSaving.toNumber(),

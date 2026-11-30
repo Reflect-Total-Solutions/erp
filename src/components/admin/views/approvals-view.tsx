@@ -25,6 +25,7 @@ import {
   ExternalLink,
   Loader2,
   Ban,
+  GitBranch,
 } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
 import { StatusBadge } from "@/components/admin/ui/badge";
@@ -33,6 +34,7 @@ import { SearchField } from "@/components/admin/ui/search-field";
 import { Modal } from "@/components/admin/ui/modal";
 import { TableSkeleton } from "@/components/ui/loading/table-skeleton";
 import { JobApprovalModal } from "@/components/admin/modals/job-approval-modal";
+import { DynamicApprovalWorkflowsPanel } from "@/components/admin/approvals/dynamic-approval-workflows-panel";
 import { PoDocumentPreview } from "@/components/admin/purchase-orders/po-document-preview";
 import {
   Department,
@@ -77,27 +79,39 @@ export function ApprovalsView() {
     can("purchaseOrders", "downloadExcel") || can("purchaseOrders", "download");
   const canViewPoTab = canReadPoList || canApprovePos || canRejectPos;
 
+  const canViewWorkflowsTab =
+    can("approvalStages", "viewRequests") ||
+    can("approvalStages", "approveAssignedStage") ||
+    can("approvalStages", "view") ||
+    canViewJobApprovals ||
+    canViewPoTab;
+
   const [tabOverride, setTabOverride] = useState<{
     urlTab: string | null;
-    tab: "jobs" | "purchase-orders";
+    tab: "jobs" | "purchase-orders" | "workflows";
   } | null>(null);
 
-  const moduleTab: "jobs" | "purchase-orders" = useMemo(() => {
+  const moduleTab: "jobs" | "purchase-orders" | "workflows" = useMemo(() => {
     if (tabOverride && tabOverride.urlTab === urlTab) {
+      if (tabOverride.tab === "workflows" && canViewWorkflowsTab) return "workflows";
       if (tabOverride.tab === "purchase-orders" && canViewPoTab) return "purchase-orders";
       if (tabOverride.tab === "jobs" && canViewJobApprovals) return "jobs";
     }
+    if (urlTab === "workflows" && canViewWorkflowsTab) return "workflows";
     if (urlTab === "purchase-orders" && canViewPoTab) return "purchase-orders";
     if (urlTab === "jobs" && canViewJobApprovals) return "jobs";
     if (!urlTab && canViewJobApprovals) return "jobs";
     if (!canViewJobApprovals && canViewPoTab) return "purchase-orders";
+    if (canViewWorkflowsTab) return "workflows";
     return "jobs";
-  }, [tabOverride, urlTab, canViewPoTab, canViewJobApprovals]);
+  }, [tabOverride, urlTab, canViewPoTab, canViewJobApprovals, canViewWorkflowsTab]);
 
-  const handleSwitchModuleTab = (next: "jobs" | "purchase-orders") => {
+  const handleSwitchModuleTab = (next: "jobs" | "purchase-orders" | "workflows") => {
     setTabOverride({ urlTab, tab: next });
     if (next === "purchase-orders") {
       router.replace(`${pathname}?tab=purchase-orders`, { scroll: false });
+    } else if (next === "workflows") {
+      router.replace(`${pathname}?tab=workflows`, { scroll: false });
     } else {
       router.replace(pathname, { scroll: false });
     }
@@ -478,17 +492,26 @@ export function ApprovalsView() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-200">
         <div>
           <h2 className="text-xl font-bold text-slate-900">
-            Unified Approvals &amp; Authorization Center
+            Cost Approval Center
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             {moduleTab === "purchase-orders"
               ? "Review, approve, reject, or issue submitted Purchase Orders. Self-approval is enforced via segregation of duties."
-              : "Review, authorize, or reject pending project quotations. Approved jobs automatically transition to Invoice Management for billing."}
+              : "Review, authorize, or reject pending Job quotation cost budgets across configured approval stages."}
           </p>
         </div>
 
         {/* Pending Status Counters */}
         <div className="flex flex-wrap items-center gap-2">
+          {(can("approvalStages", "view") || can("jobApprovals", "configureStages")) && (
+            <Link
+              href="/admin/approval-stages"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+            >
+              <GitBranch className="h-3.5 w-3.5 text-blue-600" />
+              <span>Approval Stages</span>
+            </Link>
+          )}
           {canViewJobApprovals && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
               <Clock className="h-4 w-4 text-amber-600" />
@@ -505,45 +528,67 @@ export function ApprovalsView() {
       </div>
 
       {/* Unified Queue Switcher Tabs */}
-      {canViewJobApprovals && canViewPoTab && (
-        <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200">
-          <button
-            type="button"
-            onClick={() => handleSwitchModuleTab("jobs")}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              moduleTab === "jobs"
-                ? "bg-white text-slate-900 shadow-xs"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <Briefcase className="h-3.5 w-3.5 text-blue-600" />
-            <span>Job Quotations</span>
-            {pendingJobsCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
-                {pendingJobsCount}
-              </span>
-            )}
-          </button>
+      {(canViewJobApprovals || canViewPoTab || canViewWorkflowsTab) && (
+        <div className="inline-flex flex-wrap rounded-xl bg-slate-100 p-1 border border-slate-200">
+          {canViewJobApprovals && (
+            <button
+              type="button"
+              onClick={() => handleSwitchModuleTab("jobs")}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                moduleTab === "jobs"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <Briefcase className="h-3.5 w-3.5 text-blue-600" />
+              <span>Job Quotations</span>
+              {pendingJobsCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                  {pendingJobsCount}
+                </span>
+              )}
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => handleSwitchModuleTab("purchase-orders")}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              moduleTab === "purchase-orders"
-                ? "bg-white text-slate-900 shadow-xs"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            <ShoppingCart className="h-3.5 w-3.5 text-indigo-600" />
-            <span>Purchase Orders</span>
-            {pendingPoCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800 border border-blue-200">
-                {pendingPoCount}
-              </span>
-            )}
-          </button>
+          {canViewPoTab && (
+            <button
+              type="button"
+              onClick={() => handleSwitchModuleTab("purchase-orders")}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                moduleTab === "purchase-orders"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <ShoppingCart className="h-3.5 w-3.5 text-indigo-600" />
+              <span>Purchase Orders</span>
+              {pendingPoCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800 border border-blue-200">
+                  {pendingPoCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          {canViewWorkflowsTab && (
+            <button
+              type="button"
+              onClick={() => handleSwitchModuleTab("workflows")}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                moduleTab === "workflows"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5 text-emerald-600" />
+              <span>Approval Workflows Queue</span>
+            </button>
+          )}
         </div>
       )}
+
+      {/* ==================== DYNAMIC APPROVAL WORKFLOWS QUEUE ==================== */}
+      {moduleTab === "workflows" && <DynamicApprovalWorkflowsPanel />}
 
       {/* ==================== TAB A: JOB QUOTATION APPROVALS ==================== */}
       {moduleTab === "jobs" && canViewJobApprovals && (
@@ -920,6 +965,22 @@ export function ApprovalsView() {
                               {/* Status */}
                               <td className="py-3.5 px-3.5 text-center whitespace-nowrap">
                                 <StatusBadge status={job.status} />
+                                {(() => {
+                                  const stages = job.approvalStageInstances || [];
+                                  if (stages.length === 0) return null;
+                                  const latestCycle = Math.max(...stages.map((s) => s.cycleNumber));
+                                  const cycleStages = stages.filter((s) => s.cycleNumber === latestCycle);
+                                  const activeStage =
+                                    cycleStages.find((s) => s.status === "PENDING") ||
+                                    cycleStages[cycleStages.length - 1];
+                                  return (
+                                    <div className="mt-1">
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
+                                        Stage {activeStage.stageNumber}/{cycleStages.length}: {activeStage.stageName}
+                                      </span>
+                                    </div>
+                                  );
+                                })()}
                                 {hasInvoice && (
                                   <div className="mt-1">
                                     <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">

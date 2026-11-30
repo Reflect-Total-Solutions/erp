@@ -22,8 +22,10 @@ An enterprise-grade Enterprise Resource Planning (ERP) platform purpose-built fo
 - **🧾 Supplier Invoicing & Budget Validation:** Invoices linked directly to quotation cost items with real-time remaining budget checks, multi-invoice tracking, and Supabase document attachments.
 - **💳 Accounts Payable (AP) Aging & Payments:** Due date derivations, countdown urgency indicators, partial/full payments with serializable isolation, receipt uploads, and audited reversals.
 - **🚚 Job Additional Expenses:** Site-level operational expenses (transport, delivery, labour, fuel, permits) with strict double-counting prevention.
+- **💵 IOU Management & Advances:** Controlled employee Job cash advance workflow (`DRAFT -> SUBMITTED -> APPROVED -> ISSUED -> PARTIALLY_SETTLED / AWAITING_REIMBURSEMENT / SETTLED`), cash returns (`IouReturn`), and overspend reimbursements (`IouReimbursement`).
+- **🧾 IOU Settlement & Receipts:** Staged expense settlements supporting budgeted `JobCostItem` lines and explicit unbudgeted lines (`isUnbudgeted`), double-counting protection, and server-validated bill/receipt attachments in the private `iou-settlements` Supabase bucket.
 - **📈 Profit & Loss Statement:** Realized gross profit calculations, margin classifications, server-side filters, multi-sheet Excel exports, and print/PDF stylesheets.
-- **🔐 Enterprise Security & RBAC:** Argon2id password hashing, Jose JWT stateless session cookies (`erp_session`), brute-force login throttling, and granular 11-module permissions with user overrides.
+- **🔐 Enterprise Security & RBAC:** Argon2id password hashing, Jose JWT stateless session cookies (`erp_session`), brute-force login throttling, and granular 13-module permissions with user overrides.
 - **📜 Immutable Audit Controller:** Complete change audit trail across all transactions with before/after state snapshots and IP tracking.
 
 ---
@@ -35,7 +37,8 @@ An enterprise-grade Enterprise Resource Planning (ERP) platform purpose-built fo
 | **Original Estimated Cost** | $\sum \text{JobCostItem.totalCost}$ | Preserved baseline from quotation |
 | **Actual Supplier Cost** | $\sum \text{SupplierInvoice.totalAmount}$ | Active, non-cancelled invoices |
 | **Additional Expenses** | $\sum \text{JobAdditionalExpense.amount}$ | Non-invoice site expenses (`linkedSupplierInvoiceId == null`) |
-| **Total Actual Cost** | $\text{Actual Supplier Cost} + \text{Additional Expenses}$ | True project realization |
+| **Approved IOU Expenses** | $\sum \text{IouSettlementExpenseItem.amount}$ | Active lines on `APPROVED` settlements only (advances, returns & reimbursements excluded) |
+| **Total Actual Cost** | $\text{Actual Supplier Cost} + \text{Additional Expenses} + \text{Approved IOU Expenses}$ | True project realization |
 | **Cost Saving** | $\max(\text{Original Cost} - \text{Actual Supplier Cost}, 0)$ | Efficiency metric; **never added to Gross Profit** |
 | **Cost Overrun** | $\max(\text{Actual Supplier Cost} - \text{Original Cost}, 0)$ | Budget excess warning |
 | **Gross Profit** | $\text{Approved Revenue} - \text{Total Actual Cost}$ | Realized contract margin |
@@ -51,7 +54,7 @@ An enterprise-grade Enterprise Resource Planning (ERP) platform purpose-built fo
 - **Frontend:** [React 19.3.0](https://react.dev/), [Tailwind CSS v4](https://tailwindcss.com/), [Lucide React](https://lucide.dev/), Radix UI
 - **Database:** [PostgreSQL](https://www.postgresql.org/) on [Neon.tech](https://neon.tech/) with connection pooling (Port 5432)
 - **ORM:** [Prisma 6.19.3](https://www.prisma.io/)
-- **File Storage:** [Supabase Storage](https://supabase.com/) (`erp-documents`, `supplier-invoices`, `purchase-orders`, `supplier-payments`, `job-additional-expenses`)
+- **File Storage:** [Supabase Storage](https://supabase.com/) (`erp-documents`, `supplier-invoices`, `purchase-orders`, `supplier-payments`, `job-additional-expenses`, `iou-settlements`)
 - **Authentication & Security:** Argon2id (`argon2`), Jose (`jose`), Stateless HTTP-only JWT cookies
 - **Spreadsheets:** SheetJS (`xlsx`) & `jszip`
 - **Math Engine:** `decimal.js` for arbitrary-precision financial calculations
@@ -84,8 +87,9 @@ cp .env.example .env
 
 Key environment variables:
 ```ini
-DATABASE_URL="postgresql://user:password@ep-spring-...-pooler...neon.tech/neondb?sslmode=require"
-DIRECT_URL="postgresql://user:password@ep-spring-...neon.tech/neondb?sslmode=require"
+# Switch between Local Postgres and Neon by commenting/uncommenting DATABASE_URL
+DATABASE_URL="postgresql://postgres:password@localhost:5432/Erp?schema=public"
+# DATABASE_URL="postgresql://user:password@ep-spring-...-pooler...neon.tech/neondb?sslmode=require"
 JWT_SECRET="generate-with-node-crypto-randomBytes"
 ADMIN_EMAIL="admin@reflecterp.com"
 ADMIN_INITIAL_PASSWORD="ChangeMe@123!"
@@ -122,6 +126,8 @@ Open **[http://localhost:3100](http://localhost:3100)** in your browser.
 | `npm run build` | Generates Prisma client and creates production build |
 | `npm run start` | Launches production server |
 | `npm run lint` | Runs ESLint check across all code |
+| `npm test` | Runs the IOU workflow, accounting, RBAC & attachment test suite |
+| `npm run test:permissions` | Runs the 16-scenario RBAC permissions verification suite |
 | `npm run db:seed` | Idempotently seeds roles, permissions, settings, and admin user |
 | `npm run db:studio`| Launches Prisma Studio UI for database exploration |
 | `npm run db:generate` | Regenerates Prisma TypeScript client |

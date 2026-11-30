@@ -40,6 +40,10 @@ import {
   Eye,
   EyeOff,
   RefreshCw,
+  Wallet,
+  Receipt,
+  FileCheck,
+  GitBranch,
 } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
 import { Modal } from "@/components/admin/ui/modal";
@@ -191,9 +195,33 @@ export function AccessControlView() {
       },
       {
         key: "approvals",
-        title: "Approval Management",
-        description: "Quotation budgets, sign-offs, and approval workflows",
+        title: "Cost Approval",
+        description: "Cost approval workflow for quotation budgets and project sign-offs",
         icon: CheckCircle2,
+      },
+      {
+        key: "clientPos",
+        title: "Client PO",
+        description: "Customer purchase orders for approved jobs, original PO document vault, and expiry alerts",
+        icon: FileCheck,
+      },
+      {
+        key: "additionalApprovals",
+        title: "Additional Approval",
+        description: "IOU settlement overrun approvals when actual expenses exceed approved IOU allocations",
+        icon: ShieldAlert,
+      },
+      {
+        key: "jobApprovals",
+        title: "Job Approval Workflows",
+        description: "Configurable multi-stage Job approval progress and stage approver assignments",
+        icon: GitBranch,
+      },
+      {
+        key: "approvalStages",
+        title: "Approval Stages",
+        description: "Centralized dynamic approval template builder across all ERP sections with unlimited stages",
+        icon: Sliders,
       },
       {
         key: "supplierInvoices",
@@ -206,6 +234,18 @@ export function AccessControlView() {
         title: "Supplier Payments",
         description: "Partial/full supplier payments, payment due dates, alerts, and settlement reports",
         icon: ClipboardCheck,
+      },
+      {
+        key: "ious",
+        title: "IOU Management",
+        description: "Employee job advances (IOUs), approvals, issuances, returns, and reimbursements",
+        icon: Wallet,
+      },
+      {
+        key: "iouSettlements",
+        title: "IOU Settlement",
+        description: "Actual expense settlement against issued IOUs, component mapping, and receipts",
+        icon: Receipt,
       },
       {
         key: "profitLoss",
@@ -1825,6 +1865,8 @@ export function AccessControlView() {
           approvals: CheckCircle2,
           supplierInvoices: FileText,
           supplierPayments: ClipboardCheck,
+          ious: Wallet,
+          iouSettlements: Receipt,
           profitLoss: FileSpreadsheet,
           accessControl: ShieldCheck,
           invoices: FileText,

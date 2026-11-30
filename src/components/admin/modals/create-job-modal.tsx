@@ -133,8 +133,33 @@ export function CreateJobModal({ isOpen, onClose, onJobCreated }: CreateJobModal
 
   // Post-upload summary modal state
   const [summaryResult, setSummaryResult] = useState<BulkUploadSummaryResult | null>(null);
+  const [templates, setTemplates] = useState<Array<{ id: string; name: string; stageCount: number; isDefault: boolean }>>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    fetch("/api/approval-stages/templates?moduleKey=jobs&operationKey=JOB_APPROVAL&includeInactive=false")
+      .then((r) => r.json())
+      .then((json) => {
+        const list = json?.data?.templates;
+        if (json?.success && Array.isArray(list)) {
+          const mapped = list
+            .filter((t: any) => t.requireApproval !== false)
+            .map((t: any) => ({
+              id: t.id,
+              name: t.name,
+              stageCount: Array.isArray(t.stages) ? t.stages.filter((s: any) => s.isActive).length : 0,
+              isDefault: Boolean(t.isDefault),
+            }));
+          setTemplates(mapped);
+          const def = mapped.find((w: any) => w.isDefault) || mapped[0];
+          if (def && !selectedTemplateId) setSelectedTemplateId(def.id);
+        }
+      })
+      .catch(() => {});
+  }, [isOpen, selectedTemplateId]);
 
   const resetAll = () => {
     setStagedFiles([]);
@@ -389,6 +414,7 @@ export function CreateJobModal({ isOpen, onClose, onJobCreated }: CreateJobModal
             handledBy: f.handledBy.trim() || undefined,
             description: f.description.trim() || undefined,
             status: "PENDING_APPROVAL",
+            approvalTemplateId: selectedTemplateId || undefined,
             totalCost: pd?.costSummary?.subTotal || 0,
             grandTotal: pd?.costSummary?.grandTotal || 0,
             costCategories: pd?.costCategories || [],
@@ -1220,6 +1246,25 @@ export function CreateJobModal({ isOpen, onClose, onJobCreated }: CreateJobModal
                         className="h-8 w-full rounded border border-slate-200 px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-blue-600"
                       />
                     </div>
+
+                    {templates.length > 0 && (
+                      <div className="sm:col-span-2 lg:col-span-3">
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Job Approval Workflow Template (Dynamic Multi-Stage)
+                        </label>
+                        <select
+                          value={selectedTemplateId}
+                          onChange={(e) => setSelectedTemplateId(e.target.value)}
+                          className="h-8 w-full rounded border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        >
+                          {templates.map((wf) => (
+                            <option key={wf.id} value={wf.id}>
+                              {wf.name} ({wf.stageCount} Stages){wf.isDefault ? " — Default" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-3">
