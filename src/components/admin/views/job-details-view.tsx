@@ -872,7 +872,7 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
             </div>
           </div>
 
-          {/* 8 Financial KPI Cards */}
+          {/* Financial KPI Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="p-3 bg-slate-50/80 rounded-lg border border-slate-200/80">
               <span className="text-[11px] font-medium text-slate-500 block">
@@ -966,43 +966,6 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
                   ? ` + IOU (${formatCurrency(financialOverview.iouExpensesTotal || 0)})`
                   : ""}
               </span>
-            </div>
-
-            <div className="p-3 bg-slate-50/80 rounded-lg border border-slate-200/80">
-              <span className="text-[11px] font-medium text-slate-500 block">
-                Budget Variance (Cost Saving)
-              </span>
-              {!financialPermissions.canViewOriginalCosts ||
-              !financialPermissions.canViewActualSupplierCosts ? (
-                <span className="text-xs font-semibold text-slate-400 mt-1.5 flex items-center gap-1">
-                  <Lock className="h-3 w-3" /> Restricted
-                </span>
-              ) : financialOverview.costDifference > 0 ? (
-                <>
-                  <span className="text-base font-bold font-mono text-emerald-700 block mt-1">
-                    +{formatCurrency(financialOverview.costSaving, { showCurrencyPrefix: true })}
-                  </span>
-                  <span className="text-[10px] text-emerald-600 font-medium">
-                    Saving vs Orig. Job Cost
-                  </span>
-                </>
-              ) : financialOverview.costDifference < 0 ? (
-                <>
-                  <span className="text-base font-bold font-mono text-rose-600 block mt-1">
-                    -{formatCurrency(financialOverview.costOverrun, { showCurrencyPrefix: true })}
-                  </span>
-                  <span className="text-[10px] text-rose-600 font-medium">
-                    Cost Overrun vs Orig. Cost
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="text-base font-bold font-mono text-slate-700 block mt-1">
-                    Rs. 0.00
-                  </span>
-                  <span className="text-[10px] text-slate-400">On Original Budget</span>
-                </>
-              )}
             </div>
 
             <div className="p-3 bg-slate-50/80 rounded-lg border border-slate-200/80">
@@ -1993,7 +1956,7 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
                     <p className="text-xs text-slate-500 max-w-md mx-auto">
                       {supplierInvSearch
                         ? `No invoices match "${supplierInvSearch}". Try clearing your search term.`
-                        : "Record actual supplier invoices against this job's saved Excel cost lines to track cost savings, payables, and Job P&L."}
+                        : "Record actual supplier invoices against this job's saved Excel cost lines to track supplier expenses, payables, and Job P&L."}
                     </p>
                   </div>
                   {!supplierInvSearch && can("supplierInvoices", "create") && (

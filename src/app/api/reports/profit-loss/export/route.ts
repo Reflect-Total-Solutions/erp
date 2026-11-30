@@ -90,10 +90,6 @@ export async function GET(req: NextRequest) {
         Value: Number(report.summary.totalActualCost.toFixed(2)),
       },
       {
-        Metric: "Cost Saving vs Original Job Cost (Informational)",
-        Value: Number(report.summary.totalCostSaving.toFixed(2)),
-      },
-      {
         Metric: "Cost Overrun vs Original Job Cost",
         Value: Number(report.summary.totalCostOverrun.toFixed(2)),
       },
@@ -136,7 +132,6 @@ export async function GET(req: NextRequest) {
       "Pending Overrun (Info)": Number((r.pendingOverrunAdditionalCost || 0).toFixed(2)),
       "Rejected Overrun (Info)": Number((r.rejectedOverrunAdditionalCost || 0).toFixed(2)),
       "Total Actual Expenses": Number(r.totalActualCost.toFixed(2)),
-      "Cost Saving": Number(r.costSaving.toFixed(2)),
       "Cost Overrun": Number(r.costOverrun.toFixed(2)),
       "Gross Profit": Number(r.grossProfit.toFixed(2)),
       "Profit Margin (%)":

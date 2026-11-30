@@ -536,8 +536,8 @@ export function JobProfitLossTab({
     }
     if (row.costDifference > 0) {
       return (
-        <span className="inline-block px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono font-bold text-[11px]">
-          +{formatCurrency(row.costSaving)} Saving
+        <span className="inline-block px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-mono font-semibold text-[11px]">
+          {formatCurrency(row.costDifference)} Remaining
         </span>
       );
     }
@@ -667,8 +667,8 @@ export function JobProfitLossTab({
           <p className="text-[11px] text-slate-500 bg-blue-50/70 border border-blue-100 rounded-lg px-3 py-2 flex items-start gap-1.5">
             <AlertCircle className="h-3.5 w-3.5 text-blue-600 shrink-0 mt-0.5" />
             <span>
-              Cost Savings are tracked strictly for budget variance efficiency and are{" "}
-              <strong>never added</strong> to Gross Profit. Purchase Orders are excluded.
+              Gross Profit is calculated from actual verified expenses (Supplier Invoices, Additional
+              Expenses, and Approved IOU Settlements). Purchase Orders are excluded.
             </span>
           </p>
         </div>
@@ -716,15 +716,15 @@ export function JobProfitLossTab({
 
               <div className="flex justify-between py-2.5">
                 <span className="font-bold text-slate-800">
-                  Cost Variance (Original − Actual Invoice Cost)
+                  Remaining Est. Budget / Overrun (Original − Actual Invoice Cost)
                 </span>
                 {!permissions.canViewOriginalCosts ||
                 !permissions.canViewActualSupplierCosts ? (
                   <span className="text-slate-400 font-semibold">Restricted</span>
                 ) : overview.costDifference > 0 ? (
-                  <span className="font-mono font-extrabold text-emerald-700">
-                    +{formatCurrency(overview.costSaving, { showCurrencyPrefix: true })}{" "}
-                    (Cost Saving)
+                  <span className="font-mono font-bold text-slate-700">
+                    {formatCurrency(overview.costDifference, { showCurrencyPrefix: true })}{" "}
+                    Remaining
                   </span>
                 ) : overview.costDifference < 0 ? (
                   <span className="font-mono font-extrabold text-rose-700">
@@ -798,7 +798,7 @@ export function JobProfitLossTab({
               className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:outline-none"
             >
               <option value="ALL">All Variance ({comparison?.rows.length || 0})</option>
-              <option value="SAVING">Cost Saving</option>
+              <option value="SAVING">Under Est. Budget</option>
               <option value="OVERRUN">Cost Overrun</option>
               <option value="ON_BUDGET">On Budget</option>
               <option value="UNINVOICED">Uninvoiced</option>
@@ -1014,8 +1014,8 @@ export function JobProfitLossTab({
                     !permissions.canViewActualSupplierCosts ? (
                       "—"
                     ) : totals.costDifference >= 0 ? (
-                      <span className="text-emerald-700">
-                        +{formatCurrency(totals.costSaving)} Saving
+                      <span className="text-slate-700">
+                        {formatCurrency(totals.costDifference)} Remaining
                       </span>
                     ) : (
                       <span className="text-rose-700">

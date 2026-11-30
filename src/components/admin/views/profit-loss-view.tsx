@@ -473,20 +473,6 @@ export function ProfitLossView() {
         {formatCurrency(j.totalActualCost)}
       </td>
 
-      {/* Cost Saving */}
-      <td className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
-        {!reportPermissions.canViewOriginalCosts ||
-        !reportPermissions.canViewActualSupplierCosts ? (
-          <span className="text-[10px] text-slate-400">—</span>
-        ) : j.costSaving > 0 ? (
-          <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold border border-emerald-200/70">
-            +{formatCurrency(j.costSaving)}
-          </span>
-        ) : (
-          <span className="text-slate-300">0.00</span>
-        )}
-      </td>
-
       {/* Cost Overrun */}
       <td className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
         {!reportPermissions.canViewOriginalCosts ||
@@ -626,7 +612,7 @@ export function ProfitLossView() {
           <span className="font-bold">Accounting &amp; Profitability Basis:</span>
           <p className="text-[11px] text-blue-800 mt-0.5 leading-relaxed">
             <strong>Total Actual Expenses</strong> = Active Supplier Invoices + Active Additional Expenses + Approved IOU Settlement Expenses.{" "}
-            <strong>Gross Profit</strong> = Approved Job Revenue − Total Actual Expenses. Cost Savings (Original Cost − Actual Supplier Cost) measure procurement efficiency and are never added to Gross Profit. Purchase Orders (commitments), cash Supplier Payments, unapproved IOU advances, IOU returns, and IOU reimbursements do not inflate or duplicate Job expenses.
+            <strong>Gross Profit</strong> = Approved Job Revenue − Total Actual Expenses. Purchase Orders (commitments), cash Supplier Payments, unapproved IOU advances, IOU returns, and IOU reimbursements do not inflate or duplicate Job expenses.
           </p>
         </div>
       </div>
@@ -679,16 +665,11 @@ export function ProfitLossView() {
                       showCurrencyPrefix: true,
                     })}
                   </p>
-                  {reportPermissions.canViewActualSupplierCosts ? (
+                  {reportPermissions.canViewActualSupplierCosts && summary.totalCostOverrun > 0 ? (
                     <div className="text-[11px] mt-1 flex items-center gap-2 flex-wrap font-mono">
-                      <span className="text-emerald-700 font-semibold">
-                        Saving: {formatCurrency(summary.totalCostSaving)}
+                      <span className="text-rose-700 font-semibold">
+                        Overrun: {formatCurrency(summary.totalCostOverrun)}
                       </span>
-                      {summary.totalCostOverrun > 0 && (
-                        <span className="text-rose-700 font-semibold">
-                          Overrun: {formatCurrency(summary.totalCostOverrun)}
-                        </span>
-                      )}
                     </div>
                   ) : (
                     <p className="text-[10px] text-slate-400 mt-1">
@@ -954,7 +935,6 @@ export function ProfitLossView() {
                     <th className="py-3 px-2.5 text-right">Add&apos;l Exp.</th>
                     <th className="py-3 px-2.5 text-right">IOU Exp.</th>
                     <th className="py-3 px-2.5 text-right">Total Actual</th>
-                    <th className="py-3 px-2.5 text-right">Cost Saving</th>
                     <th className="py-3 px-2.5 text-right">Cost Overrun</th>
                     <th className="py-3 px-2.5 text-right">Gross Profit</th>
                     <th className="py-3 px-2.5 text-center">Margin</th>
@@ -968,7 +948,7 @@ export function ProfitLossView() {
                   {paginatedJobs.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={14}
+                        colSpan={13}
                         className="py-12 text-center text-slate-400"
                       >
                         <Briefcase className="h-10 w-10 text-slate-300 stroke-[1.5] mx-auto mb-2" />
@@ -1021,12 +1001,6 @@ export function ProfitLossView() {
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
                         {formatCurrency(summary.totalActualCost)}
-                      </td>
-                      <td className="py-3 px-2.5 text-right font-mono text-emerald-700 whitespace-nowrap">
-                        {reportPermissions.canViewOriginalCosts &&
-                        reportPermissions.canViewActualSupplierCosts
-                          ? formatCurrency(summary.totalCostSaving)
-                          : "—"}
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono text-rose-700 whitespace-nowrap">
                         {reportPermissions.canViewOriginalCosts &&
