@@ -77,16 +77,20 @@ export async function POST(req: NextRequest) {
       ? await verifyPassword(user.passwordHash, password)
       : false;
 
-    // Log attempt (always, whether successful or not)
-    await prisma.loginAttempt.create({
-      data: {
-        userId: user?.id ?? null,
-        email: normalizedEmail,
-        ipAddress: ip,
-        userAgent,
-        success: isEligibleUser && passwordValid,
-      },
-    });
+    // Log attempt non-fatally (never block login flow on telemetry failure)
+    try {
+      await prisma.loginAttempt.create({
+        data: {
+          userId: user?.id ?? null,
+          email: normalizedEmail,
+          ipAddress: ip,
+          userAgent,
+          success: isEligibleUser && passwordValid,
+        },
+      });
+    } catch (attemptErr) {
+      console.error("POST /api/auth/login loginAttempt logging warning:", attemptErr);
+    }
 
     // Generic error message to avoid user enumeration
     if (!isEligibleUser || !passwordValid) {
@@ -133,17 +137,21 @@ export async function POST(req: NextRequest) {
       data: { lastLoginAt: new Date() },
     });
 
-    // Audit log
-    await prisma.auditLog.create({
-      data: {
-        userId: user.id,
-        action: "LOGIN",
-        resource: "auth",
-        ipAddress: ip,
-        userAgent,
-        details: { roles },
-      },
-    });
+    // Audit log (non-fatal if telemetry table insert encounters transient issue)
+    try {
+      await prisma.auditLog.create({
+        data: {
+          userId: user.id,
+          action: "LOGIN",
+          resource: "auth",
+          ipAddress: ip,
+          userAgent,
+          details: { roles },
+        },
+      });
+    } catch (auditErr) {
+      console.error("POST /api/auth/login auditLog warning:", auditErr);
+    }
 
     // Attach cookie directly to response with protocol-aware Secure flag
     const response = NextResponse.json({
@@ -153,10 +161,25 @@ export async function POST(req: NextRequest) {
     });
     response.cookies.set(SESSION_COOKIE, token, getSessionCookieOptions(req));
     return response;
-  } catch (err) {
-    console.error("POST /api/auth/login error:", err);
+  } catch (err: any) {
+    const rawMsg = String(err?.message || "");
+    const prismaCode = String(err?.code || "");
+    let errorCode = "AUTH_INTERNAL_ERROR";
+    if (rawMsg.includes("JWT_SECRET")) {
+      errorCode = "JWT_SECRET_INVALID";
+    } else if (prismaCode === "P1001" || prismaCode === "P1002" || rawMsg.includes("Can't reach database")) {
+      errorCode = "DATABASE_UNREACHABLE";
+    } else if (prismaCode === "P2021" || prismaCode === "P2022" || rawMsg.includes("does not exist")) {
+      errorCode = "DATABASE_SCHEMA_MISMATCH";
+    } else if (rawMsg.includes("Query Engine") || rawMsg.includes("prisma")) {
+      errorCode = "PRISMA_ENGINE_ERROR";
+    }
+    console.error(`POST /api/auth/login error [${errorCode}]:`, err);
     return NextResponse.json(
-      { error: "Unable to sign in right now. Please try again shortly." },
+      {
+        error: "Unable to sign in right now. Please try again shortly.",
+        code: errorCode,
+      },
       { status: 500 }
     );
   }
