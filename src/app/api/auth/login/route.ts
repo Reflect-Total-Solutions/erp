@@ -163,15 +163,45 @@ export async function POST(req: NextRequest) {
     return response;
   } catch (err: any) {
     const rawMsg = String(err?.message || "");
+    const sanitizedDetail = rawMsg
+      .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, "postgresql://[REDACTED]")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 260);
     const prismaCode = String(err?.code || "");
     let errorCode = "AUTH_INTERNAL_ERROR";
     if (rawMsg.includes("JWT_SECRET")) {
       errorCode = "JWT_SECRET_INVALID";
-    } else if (prismaCode === "P1001" || prismaCode === "P1002" || rawMsg.includes("Can't reach database")) {
+    } else if (
+      rawMsg.includes("Environment variable not found: DATABASE_URL") ||
+      rawMsg.includes("the URL must start with the protocol")
+    ) {
+      errorCode = "DATABASE_URL_MISSING";
+    } else if (
+      rawMsg.includes("could not locate the Query Engine") ||
+      rawMsg.includes("libquery_engine") ||
+      rawMsg.includes("query_engine") ||
+      rawMsg.includes("ENOENT")
+    ) {
+      errorCode = "PRISMA_ENGINE_NOT_FOUND";
+    } else if (
+      prismaCode === "P1001" ||
+      prismaCode === "P1002" ||
+      prismaCode === "P1017" ||
+      rawMsg.includes("Can't reach database") ||
+      rawMsg.includes("ECONNREFUSED") ||
+      rawMsg.includes("ETIMEDOUT") ||
+      rawMsg.includes("channel_binding") ||
+      rawMsg.includes("SSL")
+    ) {
       errorCode = "DATABASE_UNREACHABLE";
-    } else if (prismaCode === "P2021" || prismaCode === "P2022" || rawMsg.includes("does not exist")) {
+    } else if (
+      prismaCode === "P2021" ||
+      prismaCode === "P2022" ||
+      rawMsg.includes("does not exist")
+    ) {
       errorCode = "DATABASE_SCHEMA_MISMATCH";
-    } else if (rawMsg.includes("Query Engine") || rawMsg.includes("prisma")) {
+    } else if (prismaCode.startsWith("P") || rawMsg.toLowerCase().includes("prisma")) {
       errorCode = "PRISMA_ENGINE_ERROR";
     }
     console.error(`POST /api/auth/login error [${errorCode}]:`, err);
@@ -179,6 +209,8 @@ export async function POST(req: NextRequest) {
       {
         error: "Unable to sign in right now. Please try again shortly.",
         code: errorCode,
+        ...(prismaCode ? { prismaCode } : {}),
+        ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
       },
       { status: 500 }
     );

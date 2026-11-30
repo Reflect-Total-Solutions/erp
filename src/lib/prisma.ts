@@ -146,7 +146,7 @@ export function getPrisma(): PrismaClient {
     const initialClient = new PrismaClient({
       log: ["error"],
     });
-    if (isStalePrismaClient(initialClient)) {
+    if (process.env.NODE_ENV !== "production" && isStalePrismaClient(initialClient)) {
       const reloaded = createFreshPrismaClientInstance();
       if (!isStalePrismaClient(reloaded)) {
         void initialClient.$disconnect().catch(() => {});
@@ -159,7 +159,7 @@ export function getPrisma(): PrismaClient {
     return globalForPrisma.prisma;
   }
 
-  if (isStalePrismaClient(globalForPrisma.prisma)) {
+  if (process.env.NODE_ENV !== "production" && isStalePrismaClient(globalForPrisma.prisma)) {
     const now = Date.now();
     const lastAttempt = globalForPrisma.prismaLastRefreshAttemptMs || 0;
     if (now - lastAttempt > 5000) {

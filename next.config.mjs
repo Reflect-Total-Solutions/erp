@@ -1,7 +1,11 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   /* config options here */
-  serverExternalPackages: ["argon2", "@prisma/client", ".prisma/client"],
+  serverExternalPackages: ["argon2", "@prisma/client"],
+  outputFileTracingIncludes: {
+    "/api/**/*": ["./node_modules/.prisma/client/**/*", "./node_modules/@prisma/client/**/*"],
+    "/admin/**/*": ["./node_modules/.prisma/client/**/*"],
+  },
   experimental: {
     agentFeedback: true,
   },
