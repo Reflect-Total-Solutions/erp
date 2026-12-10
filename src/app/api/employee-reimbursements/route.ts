@@ -22,6 +22,11 @@ import {
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
 import { computeSettlementReimbursementSummary } from "@/lib/iou-calculations";
+import {
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 
 // GET /api/employee-reimbursements
 // Lists IOU Settlements with employee personal contribution & reimbursement tracking,
@@ -45,6 +50,25 @@ export async function GET(req: NextRequest) {
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
+    if (!caps.hasSettlementExt || !caps.hasEmployeeReimbursementPayments) {
+      return NextResponse.json({
+        success: true,
+        data: [],
+        schemaPendingMigration: true,
+        pagination: { page: 1, limit: 20, totalItems: 0, totalPages: 1 },
+        summary: {
+          totalRecords: 0,
+          totalPersonalContribution: 0,
+          totalAlreadyPaid: 0,
+          totalOutstandingPayable: 0,
+          pendingCount: 0,
+          partiallyPaidCount: 0,
+          paidCount: 0,
+        },
+      });
+    }
+
     const { searchParams } = new URL(req.url);
     const search = searchParams.get("search")?.trim() || "";
     const jobId = searchParams.get("jobId")?.trim() || "";
@@ -98,7 +122,6 @@ export async function GET(req: NextRequest) {
         { job: { name: { contains: search, mode: "insensitive" } } },
         { employee: { name: { contains: search, mode: "insensitive" } } },
         { employee: { email: { contains: search, mode: "insensitive" } } },
-        { employee: { employeeCode: { contains: search, mode: "insensitive" } } },
         { employeeId: { contains: search, mode: "insensitive" } },
       ];
       if (where.OR) {
@@ -139,22 +162,15 @@ export async function GET(req: NextRequest) {
           job: {
             select: { id: true, jobCode: true, name: true, clientName: true, status: true },
           },
-          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+          employee: { select: { id: true, name: true, email: true } },
           items: {
             where: { status: "ACTIVE" },
-            select: {
-              id: true,
-              status: true,
-              amount: true,
-              paymentSource: true,
-              companyAdvanceAmount: true,
-              personalMoneyAmount: true,
-            },
+            select: buildIouSettlementItemSelect(caps),
           },
           employeeReimbursementPayments: {
             orderBy: { paymentDate: "desc" },
             include: {
-              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+              employee: { select: { id: true, name: true, email: true } },
               createdBy: { select: { id: true, name: true } },
               reversedBy: { select: { id: true, name: true } },
             },
@@ -308,12 +324,19 @@ export async function POST(req: NextRequest) {
     }
 
     const db = getPrisma();
+    const capsPre = await getDbSchemaCapabilities(db);
+    if (!capsPre.hasSettlementExt || !capsPre.hasEmployeeReimbursementPayments) {
+      return NextResponse.json(
+        { success: false, error: "Employee reimbursement payments require the latest database migration on this environment." },
+        { status: 503 }
+      );
+    }
     const settlementPre = await (db.iouSettlement as any).findFirst({
       where: { id: settlementId, deletedAt: null },
-      include: {
+      select: buildIouSettlementSelect(capsPre, {
         iou: { select: { id: true, iouNumber: true } },
         job: { select: { id: true, jobCode: true } },
-      },
+      }),
     });
     if (!settlementPre) {
       return NextResponse.json({ success: false, error: "IOU Settlement not found." }, { status: 404 });
@@ -357,18 +380,26 @@ export async function POST(req: NextRequest) {
     }
 
     const txResult = await db.$transaction(async (tx) => {
+      const caps = await getDbSchemaCapabilities(tx);
+      if (!caps.hasSettlementExt || !caps.hasEmployeeReimbursementPayments) {
+        throw Object.assign(
+          new Error("Employee reimbursement payments require the latest database migration on this environment."),
+          { status: 503 }
+        );
+      }
+
       await tx.$queryRaw`SELECT id FROM "iou_settlements" WHERE id = ${settlementId} FOR UPDATE`;
 
       const settlement = await (tx.iouSettlement as any).findUnique({
         where: { id: settlementId },
-        include: {
+        select: buildIouSettlementSelect(caps, {
           iou: true,
           job: { select: { id: true, jobCode: true, name: true } },
-          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
-          items: { where: { status: "ACTIVE" } },
+          employee: { select: { id: true, name: true, email: true } },
+          items: { where: { status: "ACTIVE" }, select: buildIouSettlementItemSelect(caps) },
           employeeReimbursementPayments: true,
           additionalApprovals: { select: { id: true, status: true } },
-        },
+        }),
       });
 
       if (!settlement || settlement.deletedAt) {
@@ -456,12 +487,12 @@ export async function POST(req: NextRequest) {
             },
           },
           job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
-          items: { orderBy: { rowNumber: "asc" } },
+          employee: { select: { id: true, name: true, email: true } },
+          items: { orderBy: { rowNumber: "asc" }, select: buildIouSettlementItemSelect(caps) },
           employeeReimbursementPayments: {
             orderBy: { paymentDate: "desc" },
             include: {
-              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+              employee: { select: { id: true, name: true, email: true } },
               createdBy: { select: { id: true, name: true } },
               reversedBy: { select: { id: true, name: true } },
             },

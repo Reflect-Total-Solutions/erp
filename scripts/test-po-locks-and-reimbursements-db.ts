@@ -32,7 +32,6 @@ async function main() {
     const emp = await db.user.create({
       data: {
         name: `Test Employee ${suffix}`,
-        employeeCode: `EMP-T-${suffix}`,
         email: `po_emp_${suffix}@test.local`,
         passwordHash: "hash",
         isActive: true,

@@ -6,6 +6,11 @@ import {
 } from "@/lib/approval-notifications";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { recalculateIouFinancesTx } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 import { roundFinancial } from "@/lib/financial";
 
 type TxOrClient = Prisma.TransactionClient | any;
@@ -860,7 +865,8 @@ export async function syncBusinessRecordApprovalOutcomeTx(
         newData: { status: outcome, stageOrder, stageName },
       },
     });
-    if ((tx as any).poComponentLock) {
+    const poCaps = await getDbSchemaCapabilities(tx);
+    if (poCaps.hasPoComponentLocks && (tx as any).poComponentLock) {
       const heldLocks = await (tx.poComponentLock as any).findMany({
         where: { purchaseOrderId: po.id },
         select: { jobCostItemId: true },
@@ -881,9 +887,10 @@ export async function syncBusinessRecordApprovalOutcomeTx(
     }
     await recalculateJobFinances(po.jobId, tx);
   } else if (workflow.moduleKey === "ious") {
+    const iouCaps = await getDbSchemaCapabilities(tx);
     const iou = await tx.iou.findUnique({
       where: { id: workflow.recordId },
-      include: { requestedComponents: true },
+      select: buildIouSelect(iouCaps, { requestedComponents: true }),
     });
     if (!iou) return;
     if (outcome === "APPROVED") {
@@ -912,6 +919,7 @@ export async function syncBusinessRecordApprovalOutcomeTx(
           approvedAt: now,
           updatedById: actorUserId,
         },
+        select: { id: true },
       });
     } else {
       await tx.iou.update({
@@ -923,6 +931,7 @@ export async function syncBusinessRecordApprovalOutcomeTx(
           rejectionReason: reason || null,
           updatedById: actorUserId,
         },
+        select: { id: true },
       });
     }
     await tx.iouApprovalHistory.create({
@@ -937,7 +946,11 @@ export async function syncBusinessRecordApprovalOutcomeTx(
       },
     });
   } else if (workflow.moduleKey === "iouSettlements") {
-    const settlement = await tx.iouSettlement.findUnique({ where: { id: workflow.recordId } });
+    const setCaps = await getDbSchemaCapabilities(tx);
+    const settlement = await tx.iouSettlement.findUnique({
+      where: { id: workflow.recordId },
+      select: buildIouSettlementSelect(setCaps),
+    });
     if (!settlement) return;
     if (outcome === "APPROVED") {
       const pendingOverruns = await tx.additionalCostApproval.count({
@@ -961,6 +974,7 @@ export async function syncBusinessRecordApprovalOutcomeTx(
           : { rejectedById: actorUserId, rejectedAt: now, rejectionReason: reason || null }),
         updatedById: actorUserId,
       },
+      select: { id: true },
     });
     await tx.iouSettlementAuditLog.create({
       data: {

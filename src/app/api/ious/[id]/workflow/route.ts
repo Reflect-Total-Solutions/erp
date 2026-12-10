@@ -14,6 +14,11 @@ import {
   serializeApprovalWorkflow,
   startApprovalWorkflowTx,
 } from "@/lib/approval-engine";
+import {
+  buildIouSelect,
+  getDbSchemaCapabilities,
+  sanitizeIouWriteData,
+} from "@/lib/db-schema-compat";
 
 // POST /api/ious/[id]/workflow
 // Actions: SUBMIT | APPROVE | REJECT | ISSUE | CANCEL | RETURN_TO_DRAFT
@@ -96,10 +101,11 @@ export async function POST(
 
     const updatedIou = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "ious" WHERE id = ${id} FOR UPDATE`;
+      const caps = await getDbSchemaCapabilities(tx);
 
       const iou = await (tx.iou as any).findFirst({
         where: { id, deletedAt: null },
-        include: {
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, status: true, deletedAt: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           settlements: {
@@ -108,7 +114,7 @@ export async function POST(
           },
           returns: { where: { status: "RECORDED" }, select: { id: true } },
           reimbursements: { where: { status: { not: "CANCELLED" } }, select: { id: true } },
-        },
+        }),
       });
 
       if (!iou) {
@@ -371,12 +377,15 @@ export async function POST(
 
       const updated = await (tx.iou as any).update({
         where: { id },
-        data: {
-          status: nextStatus,
-          ...extraData,
-          updatedById: session.userId,
-        },
-        include: {
+        data: sanitizeIouWriteData(
+          {
+            status: nextStatus,
+            ...extraData,
+            updatedById: session.userId,
+          },
+          caps
+        ),
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           createdBy: { select: { id: true, name: true, email: true } },
@@ -384,7 +393,7 @@ export async function POST(
           issuedBy: { select: { id: true, name: true, email: true } },
           rejectedBy: { select: { id: true, name: true, email: true } },
           cancelledBy: { select: { id: true, name: true, email: true } },
-        },
+        }),
       });
 
       if (action === "SUBMIT") {
@@ -425,6 +434,7 @@ export async function POST(
                 approvedById: null,
                 approvedAt: null,
               },
+              select: { id: true },
             });
             updated.status = "SUBMITTED";
             updated.approvedById = null;

@@ -7,6 +7,7 @@ import {
   downloadAttachmentFromStorage,
 } from "@/lib/supabase";
 import { canUserAccessSettlementRecord } from "@/lib/iou-helpers";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 // GET /api/employee-reimbursements/payments/[paymentId]/receipt
 export async function GET(
@@ -24,6 +25,13 @@ export async function GET(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
+    if (!caps.hasEmployeeReimbursementPayments) {
+      return NextResponse.json(
+        { success: false, error: "Employee reimbursement payments require the latest database migration." },
+        { status: 503 }
+      );
+    }
     const payment = await (db.employeeReimbursementPayment as any).findUnique({
       where: { id: paymentId },
       include: {

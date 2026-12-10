@@ -22,6 +22,14 @@ import {
 import { computeJobFinancialAnalysis } from "../src/lib/job-financial-analysis";
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_MODULES } from "../src/lib/permissions";
 import { iouSettlementLineInputSchema } from "../src/lib/validations/iou";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  sanitizeIouItemWriteData,
+  sanitizeIouWriteData,
+  sanitizeSettlementWriteData,
+} from "../src/lib/db-schema-compat";
 
 test("Company Address: centralized config enforces 803, ONE GALLE FACE TOWER, COLOMBO 01", () => {
   assert.equal(COMPANY_ADDRESS, "803, ONE GALLE FACE TOWER, COLOMBO 01");
@@ -355,4 +363,54 @@ test("RBAC & Zod Schemas: new permissions and payment source fields are register
     personalMoneyAmount: 3000,
   });
   assert.equal(parsedLine.success, true);
+});
+
+test("Schema compatibility builders strip un-migrated columns/relations when live DB lacks 20261210120000", () => {
+  const legacyCaps = {
+    hasIouExt: false,
+    hasSettlementExt: false,
+    hasItemPaymentSource: false,
+    hasPoComponentLocks: false,
+    hasEmployeeReimbursementPayments: false,
+  };
+  const iouSel = buildIouSelect(legacyCaps, { employeeReimbursementPayments: true });
+  assert.equal("advanceOverrideReason" in iouSel, false);
+  assert.equal("companyAdvanceUtilized" in iouSel, false);
+  assert.equal("employeePersonalContribution" in iouSel, false);
+  assert.equal("employeeReimbursementPayments" in iouSel, false);
+  assert.equal(iouSel.iouNumber, true);
+
+  const setSel = buildIouSettlementSelect(legacyCaps, { employeeReimbursementPayments: true });
+  assert.equal("employeeReimbursementPayable" in setSel, false);
+  assert.equal("reimbursementStatus" in setSel, false);
+  assert.equal("employeeReimbursementPayments" in setSel, false);
+  assert.equal(setSel.settlementNumber, true);
+
+  const itemSel = buildIouSettlementItemSelect(legacyCaps);
+  assert.equal("paymentSource" in itemSel, false);
+  assert.equal("personalMoneyAmount" in itemSel, false);
+  assert.equal(itemSel.amount, true);
+
+  const cleanIouWrite = sanitizeIouWriteData(
+    { status: "ISSUED", advanceOverrideReason: "Emergency", companyAdvanceUtilized: "10.00" },
+    legacyCaps
+  );
+  assert.equal("advanceOverrideReason" in cleanIouWrite, false);
+  assert.equal("companyAdvanceUtilized" in cleanIouWrite, false);
+  assert.equal(cleanIouWrite.status, "ISSUED");
+
+  const cleanSetWrite = sanitizeSettlementWriteData(
+    { totalExpenseAmount: "500.00", employeeReimbursementPayable: "100.00" },
+    legacyCaps
+  );
+  assert.equal("employeeReimbursementPayable" in cleanSetWrite, false);
+  assert.equal(cleanSetWrite.totalExpenseAmount, "500.00");
+
+  const cleanItemWrite = sanitizeIouItemWriteData(
+    { amount: "500.00", paymentSource: "EMPLOYEE_PERSONAL", personalMoneyAmount: "500.00" },
+    legacyCaps
+  );
+  assert.equal("paymentSource" in cleanItemWrite, false);
+  assert.equal("personalMoneyAmount" in cleanItemWrite, false);
+  assert.equal(cleanItemWrite.amount, "500.00");
 });

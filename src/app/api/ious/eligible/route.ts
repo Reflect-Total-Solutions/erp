@@ -4,6 +4,12 @@ import { getSession } from "@/lib/auth";
 import { checkSessionPermission } from "@/lib/permissions";
 import { IOU_SETTLEABLE_STATUSES } from "@/lib/iou-calculations";
 import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
+import {
   buildIouVisibilityWhere,
   getJobCostItemsWithSettlementStatus,
   serializeIou,
@@ -51,39 +57,41 @@ export async function GET(req: NextRequest) {
       where.id = visWhere.id;
     }
 
+    const caps = await getDbSchemaCapabilities(db);
     const eligibleIous = await (db.iou as any).findMany({
       where,
       orderBy: [{ iouDate: "desc" }, { createdAt: "desc" }],
-      include: {
+      select: buildIouSelect(caps, {
         job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
-        requestedBy: { select: { id: true, name: true, email: true, employeeCode: true } },
+        requestedBy: { select: { id: true, name: true, email: true } },
         settlements: {
           where: { deletedAt: null },
-          include: {
+          select: buildIouSettlementSelect(caps, {
             items: {
               where: { status: "ACTIVE" },
-              select: {
-                id: true,
-                status: true,
-                amount: true,
-                paymentSource: true,
-                companyAdvanceAmount: true,
-                personalMoneyAmount: true,
-              },
+              select: buildIouSettlementItemSelect(caps),
             },
-            employeeReimbursementPayments: {
-              where: { status: "ACTIVE" },
-              select: { id: true, status: true, amount: true },
-            },
-          },
+            ...(caps.hasEmployeeReimbursementPayments
+              ? {
+                  employeeReimbursementPayments: {
+                    where: { status: "ACTIVE" },
+                    select: { id: true, status: true, amount: true },
+                  },
+                }
+              : {}),
+          }),
         },
         returns: { where: { status: "RECORDED" }, select: { id: true, status: true, amount: true } },
         reimbursements: { where: { status: "PAID" }, select: { id: true, status: true, amount: true } },
-        employeeReimbursementPayments: {
-          where: { status: "ACTIVE" },
-          select: { id: true, status: true, amount: true },
-        },
-      },
+        ...(caps.hasEmployeeReimbursementPayments
+          ? {
+              employeeReimbursementPayments: {
+                where: { status: "ACTIVE" },
+                select: { id: true, status: true, amount: true },
+              },
+            }
+          : {}),
+      }),
     });
 
     let selectedJobComponents: any = null;

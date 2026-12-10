@@ -25,6 +25,13 @@ import {
   serializeApprovalWorkflow,
   startApprovalWorkflowTx,
 } from "@/lib/approval-engine";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+  sanitizeSettlementWriteData,
+} from "@/lib/db-schema-compat";
 
 // POST /api/iou-settlements/[id]/workflow
 // Actions: SUBMIT | APPROVE | REJECT | CANCEL | RETURN_TO_DRAFT
@@ -94,17 +101,21 @@ export async function POST(
     const isAdmin = session.roles?.some((r) => r.toLowerCase() === "admin");
 
     const updatedSettlement = await db.$transaction(async (tx) => {
+      const caps = await getDbSchemaCapabilities(tx);
       const settlement = await (tx.iouSettlement as any).findFirst({
         where: { id, deletedAt: null },
-        include: {
+        select: buildIouSettlementSelect(caps, {
           iou: {
-            include: {
+            select: buildIouSelect(caps, {
               reimbursements: { where: { status: "PAID" } },
-            },
+            }),
           },
           job: { select: { id: true, jobCode: true, deletedAt: true } },
-          items: { where: { status: "ACTIVE" } },
-        },
+          items: {
+            where: { status: "ACTIVE" },
+            select: buildIouSettlementItemSelect(caps),
+          },
+        }),
       });
 
       if (!settlement) {
@@ -377,12 +388,16 @@ export async function POST(
 
       await (tx.iouSettlement as any).update({
         where: { id },
-        data: {
-          status: nextStatus,
-          totalExpenseAmount: totalDec.toFixed(2),
-          ...extraData,
-          updatedById: session.userId,
-        },
+        data: sanitizeSettlementWriteData(
+          {
+            status: nextStatus,
+            totalExpenseAmount: totalDec.toFixed(2),
+            ...extraData,
+            updatedById: session.userId,
+          },
+          caps
+        ),
+        select: { id: true },
       });
 
       await (tx.iouSettlementAuditLog as any).create({
@@ -414,12 +429,16 @@ export async function POST(
         });
       }
 
-      const refreshedAmounts = await (tx.iouSettlement as any).findUnique({
-        where: { id },
-        select: { employeePersonalContribution: true, employeeReimbursementPayable: true },
-      });
-      const personalContribNum = Number(refreshedAmounts?.employeePersonalContribution || 0);
-      const payableNum = Number(refreshedAmounts?.employeeReimbursementPayable || 0);
+      let personalContribNum = 0;
+      let payableNum = 0;
+      if (caps.hasSettlementExt) {
+        const refreshedAmounts = await (tx.iouSettlement as any).findUnique({
+          where: { id },
+          select: { employeePersonalContribution: true, employeeReimbursementPayable: true },
+        });
+        personalContribNum = Number(refreshedAmounts?.employeePersonalContribution || 0);
+        payableNum = Number(refreshedAmounts?.employeeReimbursementPayable || 0);
+      }
 
       if (action === "SUBMIT" && personalContribNum > 0) {
         const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
@@ -461,7 +480,7 @@ export async function POST(
 
       const finalSettlement = await (tx.iouSettlement as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSettlementSelect(caps, {
           iou: {
             select: {
               id: true,
@@ -479,10 +498,15 @@ export async function POST(
           submittedBy: { select: { id: true, name: true } },
           rejectedBy: { select: { id: true, name: true } },
           cancelledBy: { select: { id: true, name: true } },
-          items: { orderBy: { rowNumber: "asc" }, include: { attachments: { where: { deletedAt: null } } } },
+          items: {
+            orderBy: { rowNumber: "asc" },
+            select: buildIouSettlementItemSelect(caps, {
+              attachments: { where: { deletedAt: null } },
+            }),
+          },
           attachments: { where: { deletedAt: null } },
           auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
-        },
+        }),
       });
       return { finalSettlement, dynWf };
     });

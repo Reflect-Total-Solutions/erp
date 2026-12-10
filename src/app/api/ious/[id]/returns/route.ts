@@ -13,6 +13,12 @@ import {
   recalculateIouFinancesTx,
   serializeIou,
 } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 
 // POST /api/ious/[id]/returns
 // Records unused IOU advance money returned by the employee to the company.
@@ -82,17 +88,23 @@ export async function POST(
 
     const result = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "ious" WHERE id = ${id} FOR UPDATE`;
+      const caps = await getDbSchemaCapabilities(tx);
 
       const iou = await (tx.iou as any).findFirst({
         where: { id, deletedAt: null },
-        include: {
+        select: buildIouSelect(caps, {
           settlements: {
             where: { deletedAt: null },
-            include: { items: { where: { status: "ACTIVE" } } },
+            select: buildIouSettlementSelect(caps, {
+              items: {
+                where: { status: "ACTIVE" },
+                select: buildIouSettlementItemSelect(caps),
+              },
+            }),
           },
           returns: { where: { status: "RECORDED" } },
           reimbursements: { where: { status: "PAID" } },
-        },
+        }),
       });
 
       if (!iou) {
@@ -173,12 +185,14 @@ export async function POST(
 
       const fullIou = await (tx.iou as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           settlements: {
             where: { deletedAt: null },
-            include: { items: { where: { status: "ACTIVE" } } },
+            select: buildIouSettlementSelect(caps, {
+              items: { where: { status: "ACTIVE" }, select: buildIouSettlementItemSelect(caps) },
+            }),
           },
           returns: {
             orderBy: { createdAt: "desc" },
@@ -188,7 +202,7 @@ export async function POST(
             },
           },
           reimbursements: { where: { status: "PAID" } },
-        },
+        }),
       });
 
       return { createdReturn, fullIou };

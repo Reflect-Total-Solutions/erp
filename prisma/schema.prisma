@@ -109,7 +109,6 @@ model User {
   id           String    @id @default(cuid())
   email        String    @unique
   name         String
-  employeeCode String?   @unique @map("employee_code")
   passwordHash String    @map("password_hash")
   phone        String?   @map("phone")
   jobTitle     String?   @map("job_title")

@@ -10,6 +10,7 @@ import {
   recalculateIouFinancesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 // POST /api/employee-reimbursements/payments/[paymentId]/reverse
 export async function POST(
@@ -60,6 +61,13 @@ export async function POST(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
+    if (!caps.hasEmployeeReimbursementPayments) {
+      return NextResponse.json(
+        { success: false, error: "Employee reimbursement payments require the latest database migration." },
+        { status: 503 }
+      );
+    }
     const result = await db.$transaction(async (tx) => {
       const existing = await (tx.employeeReimbursementPayment as any).findUnique({
         where: { id: paymentId },
@@ -106,12 +114,12 @@ export async function POST(
             },
           },
           job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+          employee: { select: { id: true, name: true, email: true } },
           items: { orderBy: { rowNumber: "asc" } },
           employeeReimbursementPayments: {
             orderBy: { paymentDate: "desc" },
             include: {
-              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+              employee: { select: { id: true, name: true, email: true } },
               createdBy: { select: { id: true, name: true } },
               reversedBy: { select: { id: true, name: true } },
             },

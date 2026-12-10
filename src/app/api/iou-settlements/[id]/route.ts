@@ -23,6 +23,14 @@ import {
 } from "@/lib/iou-helpers";
 import { syncSettlementAdditionalApprovalsTx } from "@/lib/additional-approval-helpers";
 import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+  sanitizeIouItemWriteData,
+  sanitizeSettlementWriteData,
+} from "@/lib/db-schema-compat";
 
 // GET /api/iou-settlements/[id]
 export async function GET(
@@ -38,12 +46,13 @@ export async function GET(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
     const settlement = await (db.iouSettlement as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSettlementSelect(caps, {
         iou: {
-          include: {
-            requestedBy: { select: { id: true, name: true, email: true, employeeCode: true } },
+          select: buildIouSelect(caps, {
+            requestedBy: { select: { id: true, name: true, email: true } },
             settlements: {
               where: { deletedAt: null },
               select: { id: true, settlementNumber: true, status: true, totalExpenseAmount: true },
@@ -53,7 +62,7 @@ export async function GET(
             requestedComponents: {
               orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
             },
-          },
+          }),
         },
         job: {
           select: {
@@ -65,7 +74,7 @@ export async function GET(
             date: true,
           },
         },
-        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+        employee: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true } },
         submittedBy: { select: { id: true, name: true } },
         approvedBy: { select: { id: true, name: true } },
@@ -73,25 +82,29 @@ export async function GET(
         cancelledBy: { select: { id: true, name: true } },
         items: {
           orderBy: { rowNumber: "asc" },
-          include: {
+          select: buildIouSettlementItemSelect(caps, {
             attachments: {
               where: { deletedAt: null },
               include: { uploadedBy: { select: { id: true, name: true } } },
             },
-          },
+          }),
         },
         attachments: {
           where: { deletedAt: null },
           include: { uploadedBy: { select: { id: true, name: true } } },
         },
-        employeeReimbursementPayments: {
-          orderBy: { paymentDate: "desc" },
-          include: {
-            employee: { select: { id: true, name: true, email: true, employeeCode: true } },
-            createdBy: { select: { id: true, name: true } },
-            reversedBy: { select: { id: true, name: true } },
-          },
-        },
+        ...(caps.hasEmployeeReimbursementPayments
+          ? {
+              employeeReimbursementPayments: {
+                orderBy: { paymentDate: "desc" },
+                include: {
+                  employee: { select: { id: true, name: true, email: true } },
+                  createdBy: { select: { id: true, name: true } },
+                  reversedBy: { select: { id: true, name: true } },
+                },
+              },
+            }
+          : {}),
         auditLogs: {
           orderBy: { createdAt: "desc" },
           include: { user: { select: { id: true, name: true, email: true } } },
@@ -100,7 +113,7 @@ export async function GET(
           orderBy: { createdAt: "asc" },
           include: { decidedBy: { select: { id: true, name: true } } },
         },
-      },
+      }),
     });
 
     if (!settlement) {
@@ -193,9 +206,10 @@ export async function PATCH(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
     const existing = await (db.iouSettlement as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSettlementSelect(caps, {
         iou: { select: { id: true, iouNumber: true, requestedById: true } },
         job: {
           select: {
@@ -206,8 +220,11 @@ export async function PATCH(
             },
           },
         },
-        items: { orderBy: { rowNumber: "asc" } },
-      },
+        items: {
+          orderBy: { rowNumber: "asc" },
+          select: buildIouSettlementItemSelect(caps),
+        },
+      }),
     });
 
     if (!existing) {
@@ -446,55 +463,63 @@ export async function PATCH(
         if (ni.id && (existing.items || []).some((e: any) => e.id === ni.id)) {
           await (tx.iouSettlementExpenseItem as any).update({
             where: { id: ni.id },
-            data: {
-              rowNumber: ni.rowNumber,
-              expenseDate: ni.expenseDateObj,
-              isUnbudgeted: ni.isUnbudgeted,
-              jobCostCategoryId: ni.jobCostCategoryId,
-              jobCostCategoryName: ni.jobCostCategoryName,
-              jobCostItemId: ni.jobCostItemId,
-              componentName: ni.componentName,
-              expenseClassification: ni.expenseClassification,
-              description: ni.description,
-              vendorName: ni.vendorName,
-              receiptNumber: ni.receiptNumber,
-              quantity: ni.quantity,
-              unit: ni.unit,
-              unitPrice: ni.unitPrice,
-              amount: ni.amountDec.toFixed(2),
-              paymentSource: ni.paymentSource,
-              companyAdvanceAmount: ni.companyAdvanceAmountStr,
-              personalMoneyAmount: ni.personalMoneyAmountStr,
-              notes: ni.notes,
-              status: "ACTIVE",
-            },
+            data: sanitizeIouItemWriteData(
+              {
+                rowNumber: ni.rowNumber,
+                expenseDate: ni.expenseDateObj,
+                isUnbudgeted: ni.isUnbudgeted,
+                jobCostCategoryId: ni.jobCostCategoryId,
+                jobCostCategoryName: ni.jobCostCategoryName,
+                jobCostItemId: ni.jobCostItemId,
+                componentName: ni.componentName,
+                expenseClassification: ni.expenseClassification,
+                description: ni.description,
+                vendorName: ni.vendorName,
+                receiptNumber: ni.receiptNumber,
+                quantity: ni.quantity,
+                unit: ni.unit,
+                unitPrice: ni.unitPrice,
+                amount: ni.amountDec.toFixed(2),
+                paymentSource: ni.paymentSource,
+                companyAdvanceAmount: ni.companyAdvanceAmountStr,
+                personalMoneyAmount: ni.personalMoneyAmountStr,
+                notes: ni.notes,
+                status: "ACTIVE",
+              },
+              caps
+            ),
+            select: { id: true },
           });
         } else {
           await (tx.iouSettlementExpenseItem as any).create({
-            data: {
-              settlementId: id,
-              jobId: existing.jobId,
-              rowNumber: ni.rowNumber,
-              expenseDate: ni.expenseDateObj,
-              isUnbudgeted: ni.isUnbudgeted,
-              jobCostCategoryId: ni.jobCostCategoryId,
-              jobCostCategoryName: ni.jobCostCategoryName,
-              jobCostItemId: ni.jobCostItemId,
-              componentName: ni.componentName,
-              expenseClassification: ni.expenseClassification,
-              description: ni.description,
-              vendorName: ni.vendorName,
-              receiptNumber: ni.receiptNumber,
-              quantity: ni.quantity,
-              unit: ni.unit,
-              unitPrice: ni.unitPrice,
-              amount: ni.amountDec.toFixed(2),
-              paymentSource: ni.paymentSource,
-              companyAdvanceAmount: ni.companyAdvanceAmountStr,
-              personalMoneyAmount: ni.personalMoneyAmountStr,
-              notes: ni.notes,
-              status: "ACTIVE",
-            },
+            data: sanitizeIouItemWriteData(
+              {
+                settlementId: id,
+                jobId: existing.jobId,
+                rowNumber: ni.rowNumber,
+                expenseDate: ni.expenseDateObj,
+                isUnbudgeted: ni.isUnbudgeted,
+                jobCostCategoryId: ni.jobCostCategoryId,
+                jobCostCategoryName: ni.jobCostCategoryName,
+                jobCostItemId: ni.jobCostItemId,
+                componentName: ni.componentName,
+                expenseClassification: ni.expenseClassification,
+                description: ni.description,
+                vendorName: ni.vendorName,
+                receiptNumber: ni.receiptNumber,
+                quantity: ni.quantity,
+                unit: ni.unit,
+                unitPrice: ni.unitPrice,
+                amount: ni.amountDec.toFixed(2),
+                paymentSource: ni.paymentSource,
+                companyAdvanceAmount: ni.companyAdvanceAmountStr,
+                personalMoneyAmount: ni.personalMoneyAmountStr,
+                notes: ni.notes,
+                status: "ACTIVE",
+              },
+              caps
+            ),
+            select: { id: true },
           });
         }
       }
@@ -502,25 +527,29 @@ export async function PATCH(
       const now = new Date();
       await (tx.iouSettlement as any).update({
         where: { id },
-        data: {
-          settlementDate: settlementDateObj,
-          totalExpenseAmount: totalExpenseDec.toFixed(2),
-          notes: notes ?? null,
-          status: nextStatus,
-          requiresReapproval: wasApproved ? true : existing.requiresReapproval,
-          reapprovalReason: wasApproved ? trimmedReapprovalReason : existing.reapprovalReason,
-          ...(wasApproved
-            ? {
-                approvedById: null,
-                approvedAt: null,
-                submittedById: session.userId,
-                submittedAt: now,
-              }
-            : nextStatus === "SUBMITTED"
-            ? { submittedById: session.userId, submittedAt: now }
-            : {}),
-          updatedById: session.userId,
-        },
+        data: sanitizeSettlementWriteData(
+          {
+            settlementDate: settlementDateObj,
+            totalExpenseAmount: totalExpenseDec.toFixed(2),
+            notes: notes ?? null,
+            status: nextStatus,
+            requiresReapproval: wasApproved ? true : existing.requiresReapproval,
+            reapprovalReason: wasApproved ? trimmedReapprovalReason : existing.reapprovalReason,
+            ...(wasApproved
+              ? {
+                  approvedById: null,
+                  approvedAt: null,
+                  submittedById: session.userId,
+                  submittedAt: now,
+                }
+              : nextStatus === "SUBMITTED"
+              ? { submittedById: session.userId, submittedAt: now }
+              : {}),
+            updatedById: session.userId,
+          },
+          caps
+        ),
+        select: { id: true },
       });
 
       await (tx.iouSettlementAuditLog as any).create({
@@ -552,7 +581,7 @@ export async function PATCH(
 
       return (tx.iouSettlement as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSettlementSelect(caps, {
           iou: {
             select: {
               id: true,
@@ -566,19 +595,28 @@ export async function PATCH(
             },
           },
           job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
-          items: { orderBy: { rowNumber: "asc" }, include: { attachments: { where: { deletedAt: null } } } },
-          attachments: { where: { deletedAt: null } },
-          employeeReimbursementPayments: {
-            orderBy: { paymentDate: "desc" },
-            include: {
-              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
-              createdBy: { select: { id: true, name: true } },
-              reversedBy: { select: { id: true, name: true } },
-            },
+          employee: { select: { id: true, name: true, email: true } },
+          items: {
+            orderBy: { rowNumber: "asc" },
+            select: buildIouSettlementItemSelect(caps, {
+              attachments: { where: { deletedAt: null } },
+            }),
           },
+          attachments: { where: { deletedAt: null } },
+          ...(caps.hasEmployeeReimbursementPayments
+            ? {
+                employeeReimbursementPayments: {
+                  orderBy: { paymentDate: "desc" },
+                  include: {
+                    employee: { select: { id: true, name: true, email: true } },
+                    createdBy: { select: { id: true, name: true } },
+                    reversedBy: { select: { id: true, name: true } },
+                  },
+                },
+              }
+            : {}),
           auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
-        },
+        }),
       });
     });
 
@@ -626,12 +664,13 @@ export async function DELETE(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
     const existing = await (db.iouSettlement as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSettlementSelect(caps, {
         iou: { select: { id: true, requestedById: true } },
         attachments: { where: { deletedAt: null }, select: { id: true, storagePath: true, bucketName: true } },
-      },
+      }),
     });
 
     if (!existing) {
@@ -665,6 +704,7 @@ export async function DELETE(
       await (tx.iouSettlement as any).update({
         where: { id },
         data: { deletedAt: new Date(), updatedById: session.userId },
+        select: { id: true },
       });
       await (tx.iouSettlementAttachment as any).updateMany({
         where: { settlementId: id },

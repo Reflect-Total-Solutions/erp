@@ -11,6 +11,7 @@ import {
   uploadIouSettlementAttachment,
 } from "@/lib/supabase";
 import { canUserAccessSettlementRecord } from "@/lib/iou-helpers";
+import { buildIouSettlementSelect, getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 // POST /api/iou-settlements/[id]/attachments
 // Uploads settlement-level or expense-line-level bills/receipts to private Supabase Storage.
@@ -37,13 +38,14 @@ export async function POST(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
     const settlement = await (db.iouSettlement as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSettlementSelect(caps, {
         iou: { select: { id: true, iouNumber: true, requestedById: true } },
         job: { select: { id: true, jobCode: true } },
         items: { select: { id: true, rowNumber: true } },
-      },
+      }),
     });
 
     if (!settlement) {

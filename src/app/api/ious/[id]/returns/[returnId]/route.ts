@@ -9,6 +9,12 @@ import {
   recalculateIouFinancesTx,
   serializeIou,
 } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 
 // PATCH /api/ious/[id]/returns/[returnId]
 // Cancels a recorded return with mandatory audit reason and recalculates IOU balance.
@@ -97,15 +103,21 @@ export async function PATCH(
         },
       });
 
+      const caps = await getDbSchemaCapabilities(tx);
       return (tx.iou as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
-          settlements: { where: { deletedAt: null }, include: { items: { where: { status: "ACTIVE" } } } },
+          settlements: {
+            where: { deletedAt: null },
+            select: buildIouSettlementSelect(caps, {
+              items: { where: { status: "ACTIVE" }, select: buildIouSettlementItemSelect(caps) },
+            }),
+          },
           returns: { orderBy: { createdAt: "desc" } },
           reimbursements: { where: { status: "PAID" } },
-        },
+        }),
       });
     });
 

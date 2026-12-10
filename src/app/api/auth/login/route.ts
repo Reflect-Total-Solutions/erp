@@ -63,9 +63,23 @@ export async function POST(req: NextRequest) {
     // ── Look up user ─────────────────────────────────────────────────────────
     const user = await prisma.user.findUnique({
       where: { email: normalizedEmail },
-      include: {
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        passwordHash: true,
+        isActive: true,
+        mustChangePassword: true,
+        lastLoginAt: true,
+        deletedAt: true,
         roles: {
-          include: { role: true },
+          select: {
+            role: {
+              select: {
+                name: true,
+              },
+            },
+          },
         },
       },
     });
@@ -135,6 +149,7 @@ export async function POST(req: NextRequest) {
     await prisma.user.update({
       where: { id: user.id },
       data: { lastLoginAt: new Date() },
+      select: { id: true },
     });
 
     // Audit log (non-fatal if telemetry table insert encounters transient issue)

@@ -16,6 +16,13 @@ import {
   syncIouRequestedComponentsTx,
 } from "@/lib/iou-helpers";
 import { startApprovalWorkflowTx } from "@/lib/approval-engine";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+  sanitizeIouWriteData,
+} from "@/lib/db-schema-compat";
 
 function csvCell(val: unknown): string {
   const s = String(val ?? "").replace(/"/g, '""');
@@ -127,13 +134,14 @@ export async function GET(req: NextRequest) {
     }
 
     const supportsReqComponents = supportsIouRequestedComponents(db);
+    const caps = await getDbSchemaCapabilities(db);
 
     const [ious, totalItems, allVisibleIous] = await Promise.all([
       (db.iou as any).findMany({
         where,
         orderBy: [{ iouDate: "desc" }, { createdAt: "desc" }],
         ...(exportType === "csv" ? {} : { skip, take: limit }),
-        include: {
+        select: buildIouSelect(caps, {
           job: {
             select: { id: true, jobCode: true, name: true, clientName: true, status: true },
           },
@@ -164,14 +172,17 @@ export async function GET(req: NextRequest) {
             : {}),
           settlements: {
             where: { deletedAt: null },
-            include: {
-              items: { where: { status: "ACTIVE" }, select: { id: true, status: true, amount: true } },
-            },
+            select: buildIouSettlementSelect(caps, {
+              items: {
+                where: { status: "ACTIVE" },
+                select: buildIouSettlementItemSelect(caps),
+              },
+            }),
           },
           returns: { where: { status: "RECORDED" }, select: { id: true, status: true, amount: true } },
           reimbursements: { where: { status: "PAID" }, select: { id: true, status: true, amount: true } },
           _count: { select: { settlements: true } },
-        },
+        }),
       }),
       (db.iou as any).count({ where }),
       (db.iou as any).findMany({
@@ -457,38 +468,42 @@ export async function POST(req: NextRequest) {
     const initialStatus = submitImmediately ? "SUBMITTED" : "DRAFT";
     const now = new Date();
     const supportsReqComponents = supportsIouRequestedComponents(db);
+    const caps = await getDbSchemaCapabilities(db);
 
     const created = await db.$transaction(async (tx) => {
       const iouNumber = await generateNextIouNumberTx(tx);
 
       const iou = await (tx.iou as any).create({
-        data: {
-          iouNumber,
-          jobId: job.id,
-          requestedById: requestedUser.id,
-          iouDate: iouDateObj,
-          purpose,
-          notes: notes || null,
-          currency: "LKR",
-          amountRequested: reqAmtDec.toFixed(2),
-          amountApproved: "0.00",
-          amountIssued: "0.00",
-          totalSettledAmount: "0.00",
-          totalReturnedAmount: "0.00",
-          totalReimbursedAmount: "0.00",
-          remainingBalance: "0.00",
-          reimbursementDue: "0.00",
-          status: initialStatus,
-          submittedById: submitImmediately ? session.userId : null,
-          submittedAt: submitImmediately ? now : null,
-          createdById: session.userId,
-          updatedById: session.userId,
-        },
-        include: {
+        data: sanitizeIouWriteData(
+          {
+            iouNumber,
+            jobId: job.id,
+            requestedById: requestedUser.id,
+            iouDate: iouDateObj,
+            purpose,
+            notes: notes || null,
+            currency: "LKR",
+            amountRequested: reqAmtDec.toFixed(2),
+            amountApproved: "0.00",
+            amountIssued: "0.00",
+            totalSettledAmount: "0.00",
+            totalReturnedAmount: "0.00",
+            totalReimbursedAmount: "0.00",
+            remainingBalance: "0.00",
+            reimbursementDue: "0.00",
+            status: initialStatus,
+            submittedById: submitImmediately ? session.userId : null,
+            submittedAt: submitImmediately ? now : null,
+            createdById: session.userId,
+            updatedById: session.userId,
+          },
+          caps
+        ),
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           createdBy: { select: { id: true, name: true, email: true } },
-        },
+        }),
       });
 
       await syncIouRequestedComponentsTx(tx, {

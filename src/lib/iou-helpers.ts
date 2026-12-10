@@ -1,6 +1,14 @@
 import { Prisma } from "@prisma/client";
 import crypto from "node:crypto";
 import { getPrisma } from "@/lib/prisma";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+  sanitizeIouWriteData,
+  sanitizeSettlementWriteData,
+} from "@/lib/db-schema-compat";
 import { Decimal, roundFinancial, toDecimal } from "@/lib/financial";
 import {
   computeIouFinancialSummary,
@@ -185,28 +193,26 @@ export async function recalculateIouFinancesTx(
 ): Promise<{ iou: any; summary: IouFinancialSummary }> {
   // Row-level lock prevents concurrent settlement/return/reimbursement races
   await tx.$queryRaw`SELECT id FROM "ious" WHERE id = ${iouId} FOR UPDATE`;
+  const caps = await getDbSchemaCapabilities(tx);
 
   const iou = await (tx.iou as any).findUnique({
     where: { id: iouId },
-    include: {
+    select: buildIouSelect(caps, {
       settlements: {
         where: { deletedAt: null },
-        include: {
+        select: buildIouSettlementSelect(caps, {
           items: {
             where: { status: "ACTIVE" },
-            select: {
-              id: true,
-              status: true,
-              amount: true,
-              paymentSource: true,
-              companyAdvanceAmount: true,
-              personalMoneyAmount: true,
-            },
+            select: buildIouSettlementItemSelect(caps),
           },
-          employeeReimbursementPayments: {
-            select: { id: true, status: true, amount: true },
-          },
-        },
+          ...(caps.hasEmployeeReimbursementPayments
+            ? {
+                employeeReimbursementPayments: {
+                  select: { id: true, status: true, amount: true },
+                },
+              }
+            : {}),
+        }),
       },
       returns: {
         where: { status: "RECORDED" },
@@ -216,11 +222,15 @@ export async function recalculateIouFinancesTx(
         where: { status: "PAID" },
         select: { id: true, status: true, amount: true },
       },
-      employeeReimbursementPayments: {
-        where: { status: "ACTIVE" },
-        select: { id: true, status: true, amount: true },
-      },
-    },
+      ...(caps.hasEmployeeReimbursementPayments
+        ? {
+            employeeReimbursementPayments: {
+              where: { status: "ACTIVE" },
+              select: { id: true, status: true, amount: true },
+            },
+          }
+        : {}),
+    }),
   });
 
   if (!iou) {
@@ -236,15 +246,19 @@ export async function recalculateIouFinancesTx(
     });
     await (tx.iouSettlement as any).update({
       where: { id: s.id },
-      data: {
-        totalExpenseAmount: sSummary.totalExpenseAmount.toFixed(2),
-        companyAdvanceUtilized: sSummary.companyAdvanceUtilized.toFixed(2),
-        employeePersonalContribution: sSummary.employeePersonalContribution.toFixed(2),
-        unusedCompanyAdvance: sSummary.unusedCompanyAdvance.toFixed(2),
-        reimbursementPaidAmount: sSummary.reimbursementPaidAmount.toFixed(2),
-        employeeReimbursementPayable: sSummary.employeeReimbursementPayable.toFixed(2),
-        reimbursementStatus: sSummary.reimbursementStatus,
-      },
+      data: sanitizeSettlementWriteData(
+        {
+          totalExpenseAmount: sSummary.totalExpenseAmount.toFixed(2),
+          companyAdvanceUtilized: sSummary.companyAdvanceUtilized.toFixed(2),
+          employeePersonalContribution: sSummary.employeePersonalContribution.toFixed(2),
+          unusedCompanyAdvance: sSummary.unusedCompanyAdvance.toFixed(2),
+          reimbursementPaidAmount: sSummary.reimbursementPaidAmount.toFixed(2),
+          employeeReimbursementPayable: sSummary.employeeReimbursementPayable.toFixed(2),
+          reimbursementStatus: sSummary.reimbursementStatus,
+        },
+        caps
+      ),
+      select: { id: true },
     });
   }
 
@@ -271,17 +285,21 @@ export async function recalculateIouFinancesTx(
 
   const updated = await (tx.iou as any).update({
     where: { id: iouId },
-    data: {
-      totalSettledAmount: summary.totalSettledAmount.toFixed(2),
-      companyAdvanceUtilized: summary.companyAdvanceUtilized.toFixed(2),
-      employeePersonalContribution: summary.employeePersonalContribution.toFixed(2),
-      totalReturnedAmount: summary.totalReturnedAmount.toFixed(2),
-      totalReimbursedAmount: summary.totalReimbursedAmount.toFixed(2),
-      remainingBalance: summary.remainingBalance.toFixed(2),
-      reimbursementDue: summary.reimbursementDue.toFixed(2),
-      status: nextStatus,
-      settledAt,
-    },
+    data: sanitizeIouWriteData(
+      {
+        totalSettledAmount: summary.totalSettledAmount.toFixed(2),
+        companyAdvanceUtilized: summary.companyAdvanceUtilized.toFixed(2),
+        employeePersonalContribution: summary.employeePersonalContribution.toFixed(2),
+        totalReturnedAmount: summary.totalReturnedAmount.toFixed(2),
+        totalReimbursedAmount: summary.totalReimbursedAmount.toFixed(2),
+        remainingBalance: summary.remainingBalance.toFixed(2),
+        reimbursementDue: summary.reimbursementDue.toFixed(2),
+        status: nextStatus,
+        settledAt,
+      },
+      caps
+    ),
+    select: buildIouSelect(caps),
   });
 
   await recalculateJobFinances(iou.jobId, tx);

@@ -15,6 +15,13 @@ import {
   syncIouRequestedComponentsTx,
 } from "@/lib/iou-helpers";
 import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+  sanitizeIouWriteData,
+} from "@/lib/db-schema-compat";
 
 // GET /api/ious/[id]
 export async function GET(
@@ -31,9 +38,10 @@ export async function GET(
   const supportsReqComponents = supportsIouRequestedComponents(db);
 
   try {
+    const caps = await getDbSchemaCapabilities(db);
     const iou = await (db.iou as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSelect(caps, {
         job: {
           select: {
             id: true,
@@ -78,18 +86,18 @@ export async function GET(
         settlements: {
           where: { deletedAt: null },
           orderBy: { createdAt: "desc" },
-          include: {
+          select: buildIouSettlementSelect(caps, {
             employee: { select: { id: true, name: true, email: true } },
             approvedBy: { select: { id: true, name: true } },
             submittedBy: { select: { id: true, name: true } },
             items: {
               orderBy: { rowNumber: "asc" },
-              include: {
+              select: buildIouSettlementItemSelect(caps, {
                 attachments: { where: { deletedAt: null } },
-              },
+              }),
             },
             attachments: { where: { deletedAt: null } },
-          },
+          }),
         },
         returns: {
           orderBy: { createdAt: "desc" },
@@ -117,7 +125,7 @@ export async function GET(
           orderBy: { createdAt: "desc" },
           include: { user: { select: { id: true, name: true, email: true } } },
         },
-      },
+      }),
     });
 
     if (!iou) {
@@ -197,15 +205,16 @@ export async function PATCH(
   try {
     const db = getPrisma();
     const supportsReqComponents = supportsIouRequestedComponents(db);
+    const caps = await getDbSchemaCapabilities(db);
     const existing = await (db.iou as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSelect(caps, {
         job: { select: { id: true, jobCode: true, name: true } },
         requestedBy: { select: { id: true, name: true } },
         ...(supportsReqComponents
           ? { requestedComponents: { select: { jobCostItemId: true } } }
           : {}),
-      },
+      }),
     });
 
     if (!existing) {
@@ -366,20 +375,23 @@ export async function PATCH(
 
       const res = await (tx.iou as any).update({
         where: { id },
-        data: {
-          jobId: nextJobId,
-          requestedById: nextRequestedById,
-          iouDate: nextDateObj,
-          amountRequested: nextAmtDec.toFixed(2),
-          purpose: nextPurpose,
-          notes: nextNotes,
-          updatedById: session.userId,
-        },
-        include: {
+        data: sanitizeIouWriteData(
+          {
+            jobId: nextJobId,
+            requestedById: nextRequestedById,
+            iouDate: nextDateObj,
+            amountRequested: nextAmtDec.toFixed(2),
+            purpose: nextPurpose,
+            notes: nextNotes,
+            updatedById: session.userId,
+          },
+          caps
+        ),
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           createdBy: { select: { id: true, name: true, email: true } },
-        },
+        }),
       });
 
       await (tx.iouAuditLog as any).create({
@@ -446,13 +458,14 @@ export async function DELETE(
 
   try {
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
     const existing = await (db.iou as any).findFirst({
       where: { id, deletedAt: null },
-      include: {
+      select: buildIouSelect(caps, {
         settlements: { where: { deletedAt: null }, select: { id: true } },
         returns: { where: { status: "RECORDED" }, select: { id: true } },
         reimbursements: { where: { status: { not: "CANCELLED" } }, select: { id: true } },
-      },
+      }),
     });
 
     if (!existing) {
@@ -500,6 +513,7 @@ export async function DELETE(
       await (tx.iou as any).update({
         where: { id },
         data: { deletedAt: new Date(), updatedById: session.userId },
+        select: { id: true },
       });
       await (tx.iouAuditLog as any).create({
         data: {

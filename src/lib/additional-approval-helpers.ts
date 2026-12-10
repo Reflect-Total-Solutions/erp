@@ -1,5 +1,11 @@
 import { Prisma } from "@prisma/client";
 import { Decimal, roundFinancial, toDecimal } from "@/lib/financial";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 import { toDateKey } from "@/lib/supplier-payment-date";
 import {
   getAuthorizedUserIdsForScope,
@@ -59,19 +65,21 @@ export async function syncSettlementAdditionalApprovalsTx(
   updatedCount: number;
   clearedCount: number;
 }> {
+  const caps = await getDbSchemaCapabilities(tx);
   const settlement = await tx.iouSettlement.findUnique({
     where: { id: settlementId },
-    include: {
+    select: buildIouSettlementSelect(caps, {
       iou: {
-        include: {
+        select: buildIouSelect(caps, {
           requestedComponents: true,
-        },
+        }),
       },
       items: {
         where: { status: "ACTIVE" },
         orderBy: [{ rowNumber: "asc" }, { createdAt: "asc" }],
+        select: buildIouSettlementItemSelect(caps),
       },
-    },
+    }),
   });
 
   if (!settlement || settlement.deletedAt) {

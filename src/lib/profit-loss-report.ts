@@ -315,7 +315,18 @@ export async function generateProfitLossReport(
               },
             },
             orderBy: { expenseDate: "desc" },
-            include: {
+            select: {
+              id: true,
+              settlementId: true,
+              jobId: true,
+              jobCostItemId: true,
+              isUnbudgeted: true,
+              componentName: true,
+              expenseClassification: true,
+              description: true,
+              expenseDate: true,
+              amount: true,
+              status: true,
               settlement: {
                 select: {
                   id: true,

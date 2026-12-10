@@ -18,6 +18,12 @@ import {
   recalculateIouFinancesTx,
   serializeIou,
 } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 
 // POST /api/ious/[id]/reimbursements
 // Records authorization and/or payment of employee reimbursement for excess expenses.
@@ -98,11 +104,12 @@ export async function POST(
 
     const rmbAmtDec = roundFinancial(amount, 2);
     const db = getPrisma();
+    const caps = await getDbSchemaCapabilities(db);
 
     // Pre-fetch IOU for file upload path and validation
     const iouPre = await (db.iou as any).findFirst({
       where: { id, deletedAt: null },
-      include: { job: { select: { id: true, jobCode: true } } },
+      select: buildIouSelect(caps, { job: { select: { id: true, jobCode: true } } }),
     });
     if (!iouPre) {
       return NextResponse.json({ success: false, error: "IOU not found." }, { status: 404 });
@@ -222,12 +229,14 @@ export async function POST(
 
       const fullIou = await (tx.iou as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
           settlements: {
             where: { deletedAt: null },
-            include: { items: { where: { status: "ACTIVE" } } },
+            select: buildIouSettlementSelect(caps, {
+              items: { where: { status: "ACTIVE" }, select: buildIouSettlementItemSelect(caps) },
+            }),
           },
           returns: { orderBy: { createdAt: "desc" } },
           reimbursements: {
@@ -238,7 +247,7 @@ export async function POST(
               paidBy: { select: { id: true, name: true } },
             },
           },
-        },
+        }),
       });
 
       return { createdRmb, fullIou };

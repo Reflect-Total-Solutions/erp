@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/prisma";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 import { Decimal, toDecimal, roundFinancial } from "@/lib/financial";
 import {
   PO_ACTIVE_COMMITMENT_STATUSES,
@@ -64,6 +65,8 @@ export async function getJobCostItemsWithPoBudget(
 
   if (!job) return null;
 
+  const caps = await getDbSchemaCapabilities(db);
+
   // Query all non-deleted PO items linked to this job's cost items + active PoComponentLock records
   const [existingPoItems, activeLocks] = await Promise.all([
     (db.purchaseOrderItem as any).findMany({
@@ -84,7 +87,7 @@ export async function getJobCostItemsWithPoBudget(
         },
       },
     }),
-    (db as any).poComponentLock
+    caps.hasPoComponentLocks && (db as any).poComponentLock
       ? (db.poComponentLock as any).findMany({
           where: {
             jobId,
@@ -741,9 +744,10 @@ export async function acquirePoComponentLocksTx(
   }
 ): Promise<string[]> {
   const costItemIds = extractLockablePoCostItemIds(items);
+  const caps = await getDbSchemaCapabilities(tx);
 
   // Release any stale locks previously held by this PO (e.g. edited lines)
-  if ((tx as any).poComponentLock) {
+  if (caps.hasPoComponentLocks && (tx as any).poComponentLock) {
     await (tx.poComponentLock as any).deleteMany({
       where: { purchaseOrderId },
     });
@@ -761,7 +765,7 @@ export async function acquirePoComponentLocksTx(
     FOR UPDATE
   `;
 
-  if ((tx as any).poComponentLock) {
+  if (caps.hasPoComponentLocks && (tx as any).poComponentLock) {
     const conflicts = await (tx.poComponentLock as any).findMany({
       where: {
         jobCostItemId: { in: costItemIds },
@@ -809,7 +813,7 @@ export async function acquirePoComponentLocksTx(
     );
   }
 
-  if ((tx as any).poComponentLock) {
+  if (caps.hasPoComponentLocks && (tx as any).poComponentLock) {
     for (const cid of costItemIds) {
       await (tx.poComponentLock as any).create({
         data: {
@@ -862,7 +866,8 @@ export async function releasePoComponentLocksTx(
     reason?: string | null;
   }
 ): Promise<number> {
-  if (!(tx as any).poComponentLock) return 0;
+  const caps = await getDbSchemaCapabilities(tx);
+  if (!caps.hasPoComponentLocks || !(tx as any).poComponentLock) return 0;
 
   const existingLocks = await (tx.poComponentLock as any).findMany({
     where: { purchaseOrderId },

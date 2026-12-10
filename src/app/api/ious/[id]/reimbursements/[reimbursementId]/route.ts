@@ -15,6 +15,12 @@ import {
   recalculateIouFinancesTx,
   serializeIou,
 } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 
 // GET /api/ious/[id]/reimbursements/[reimbursementId]
 // Protected access for reimbursement payment proof attachment
@@ -239,15 +245,21 @@ export async function PATCH(
         },
       });
 
+      const caps = await getDbSchemaCapabilities(tx);
       return (tx.iou as any).findUnique({
         where: { id },
-        include: {
+        select: buildIouSelect(caps, {
           job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
           requestedBy: { select: { id: true, name: true, email: true } },
-          settlements: { where: { deletedAt: null }, include: { items: { where: { status: "ACTIVE" } } } },
+          settlements: {
+            where: { deletedAt: null },
+            select: buildIouSettlementSelect(caps, {
+              items: { where: { status: "ACTIVE" }, select: buildIouSettlementItemSelect(caps) },
+            }),
+          },
           returns: { orderBy: { createdAt: "desc" } },
           reimbursements: { orderBy: { createdAt: "desc" } },
-        },
+        }),
       });
     });
 

@@ -13,6 +13,12 @@ import { computeJobFinancialAnalysis } from "@/lib/job-financial-analysis";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { computeDerivedPaymentSummary, toDateKey } from "@/lib/supplier-payment-date";
 import { hydrateIouRequestedComponentsFallback, serializeIou } from "@/lib/iou-helpers";
+import {
+  buildIouSelect,
+  buildIouSettlementItemSelect,
+  buildIouSettlementSelect,
+  getDbSchemaCapabilities,
+} from "@/lib/db-schema-compat";
 import { serializeClientPo } from "@/lib/client-po-helpers";
 import {
   serializeJobApprovalStageInstance,
@@ -184,6 +190,8 @@ export async function GET(
       );
     }
 
+    const caps = await getDbSchemaCapabilities(prisma);
+
     // Fetch assigned suppliers, Additional Job Expenses, and IOUs in parallel
     const [
       suppliers,
@@ -227,7 +235,7 @@ export async function GET(
             .findMany({
               where: { jobId: id, deletedAt: null },
               orderBy: { createdAt: "desc" },
-              include: {
+              select: buildIouSelect(caps, {
                 job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
                 requestedBy: { select: { id: true, name: true, email: true } },
                 approvedBy: { select: { id: true, name: true } },
@@ -242,14 +250,17 @@ export async function GET(
                 settlements: {
                   where: { deletedAt: null },
                   orderBy: { createdAt: "desc" },
-                  include: {
+                  select: buildIouSettlementSelect(caps, {
                     employee: { select: { id: true, name: true, email: true } },
-                    items: { where: { status: "ACTIVE" } },
-                  },
+                    items: {
+                      where: { status: "ACTIVE" },
+                      select: buildIouSettlementItemSelect(caps),
+                    },
+                  }),
                 },
                 returns: { where: { status: "RECORDED" } },
                 reimbursements: { where: { status: "PAID" } },
-              },
+              }),
             })
             .then((rows: any[]) =>
               supportsIouRequestedComponents(prisma)
@@ -267,7 +278,7 @@ export async function GET(
                 status: "APPROVED",
               },
             },
-            include: {
+            select: buildIouSettlementItemSelect(caps, {
               settlement: {
                 select: {
                   id: true,
@@ -279,7 +290,7 @@ export async function GET(
                   employee: { select: { name: true } },
                 },
               },
-            },
+            }),
           })
         : Promise.resolve([]),
       checkSessionPermission(session, "jobs", "viewFinancialSummary"),
