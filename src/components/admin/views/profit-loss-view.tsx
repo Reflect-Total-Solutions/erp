@@ -26,6 +26,7 @@ import { Pagination } from "@/components/admin/ui/pagination";
 import { SearchField } from "@/components/admin/ui/search-field";
 import { FilterSelect } from "@/components/admin/ui/filter-controls";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
 import { DashboardSkeleton } from "@/components/ui/loading/dashboard-skeleton";
 import { TableSkeleton } from "@/components/ui/loading/table-skeleton";
 import { JobProfitLossSummary } from "@/types/admin";
@@ -527,22 +528,14 @@ export function ProfitLossView() {
   return (
     <div className="space-y-5">
       {/* Print-Only Formal Header */}
-      <div className="hidden print:block pb-4 border-b border-slate-300">
-        <div className="flex items-start justify-between">
-          <div>
-            <h1 className="text-lg font-bold text-slate-900">
-              Reflect Total Solutions ERP — Job Profit &amp; Loss Analysis
-            </h1>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Cost Variance (Original vs Actual Supplier Invoices), Additional Expenses &amp; Net Margin Statement
-            </p>
-          </div>
-          <div className="text-right text-[11px] text-slate-600 font-mono">
-            <div>Generated: {new Date().toLocaleString()}</div>
-            <div>Jobs Included: {summary.totalJobsCount}</div>
-          </div>
-        </div>
-      </div>
+      <CompanyPrintHeader
+        title="Job Profit & Loss Analysis"
+        subtitle="Cost Variance (Original vs Actual Supplier Invoices), Additional Expenses, IOU Settlements & Net Margin Statement"
+        rightLines={[
+          `Generated: ${new Date().toLocaleString()}`,
+          `Jobs Included: ${summary.totalJobsCount}`,
+        ]}
+      />
 
       {/* Screen Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-slate-200 print:hidden">

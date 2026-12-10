@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 import { PurchaseOrder, PurchaseOrderSettings } from "@/types/admin";
 import { roundFinancial } from "@/lib/financial";
+import { getCompanyBranding } from "@/lib/company-info";
 
 function formatIsoDate(dateStr?: string | null): string {
   if (!dateStr) return "—";
@@ -20,9 +21,10 @@ export function generatePurchaseOrderWorkbook(
 ): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
 
-  const companyName = settings?.companyName || "Reflect Total Solutions (Pvt) Ltd.";
-  const companyAddress = settings?.companyAddress || "13/2, Sri Dharmapala MW, Mount Lavinia, Sri Lanka.";
-  const companyRegNo = settings?.companyRegNo ? `Co Reg No : ${settings.companyRegNo}` : "";
+  const brand = getCompanyBranding(settings);
+  const companyName = brand.name;
+  const companyAddress = brand.address;
+  const companyRegNo = settings?.companyRegNo ? `Co Reg No : ${settings.companyRegNo}` : `Co Reg No : ${brand.regNo}`;
   const currency = po.currency || "LKR";
 
   // ── SHEET 1: PURCHASE ORDER ─────────────────────────────────────────────────
@@ -341,7 +343,14 @@ export function generatePoReportCsv(orders: PurchaseOrder[], includeFinancials: 
     return str;
   };
 
-  const lines = [headers.map(escapeCsv).join(",")];
+  const brand = getCompanyBranding();
+  const lines = [
+    [brand.nameUpper].map(escapeCsv).join(","),
+    [brand.address].map(escapeCsv).join(","),
+    ["PURCHASE ORDER REGISTER REPORT"].map(escapeCsv).join(","),
+    "",
+    headers.map(escapeCsv).join(","),
+  ];
   for (const po of orders) {
     const baseRow = [
       po.poNumber,

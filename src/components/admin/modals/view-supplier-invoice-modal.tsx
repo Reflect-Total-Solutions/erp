@@ -4,6 +4,8 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { Modal } from "@/components/admin/ui/modal";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
+import { Printer } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
 import { formatCurrency } from "@/lib/financial";
 import { SupplierInvoice, SupplierPayment } from "@/types/admin";
@@ -364,6 +366,16 @@ export function ViewSupplierInvoiceModal({
       maxWidth="6xl"
     >
       <div className="space-y-4 text-xs">
+        <CompanyPrintHeader
+          title={`Supplier Invoice — ${invoice.invoiceNumber}`}
+          subtitle={`Supplier: ${invoice.supplierName || invoice.supplier?.name || "—"} | Job: ${
+            invoice.jobCode || invoice.job?.jobCode || "—"
+          }`}
+          rightLines={[
+            `Invoice Date: ${invoice.invoiceDate}`,
+            `Status: ${invoice.status}`,
+          ]}
+        />
         {/* Banner Alert if Cancelled */}
         {isCancelled && (
           <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-rose-900">
@@ -673,7 +685,17 @@ export function ViewSupplierInvoiceModal({
             </button>
           </div>
 
-          {canPayNow && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold transition-colors cursor-pointer print:hidden"
+            >
+              <Printer className="h-3.5 w-3.5 text-slate-500" />
+              <span>Print / PDF</span>
+            </button>
+
+            {canPayNow && (
             <button
               type="button"
               onClick={() => setIsMakePaymentOpen(true)}
@@ -683,6 +705,7 @@ export function ViewSupplierInvoiceModal({
               <span>Make Payment</span>
             </button>
           )}
+          </div>
         </div>
 
         {/* TAB 1: Items & Attachments */}
@@ -1203,6 +1226,15 @@ export function ViewSupplierInvoiceModal({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold transition-colors cursor-pointer print:hidden"
+            >
+              <Printer className="h-3.5 w-3.5 text-slate-500" />
+              <span>Print / PDF</span>
+            </button>
+
             {canPayNow && (
               <button
                 type="button"

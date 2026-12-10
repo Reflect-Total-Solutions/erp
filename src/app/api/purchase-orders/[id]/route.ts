@@ -8,7 +8,12 @@ import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { cleanupOrphanedStorageFiles, PURCHASE_ORDERS_BUCKET } from "@/lib/supabase";
 import { poCreateSchema } from "@/lib/validations/purchase-order";
 import { computePurchaseOrderFinancials, isJobEligibleForPo } from "@/lib/po-financial";
-import { serializePurchaseOrder, validatePoItemsAndBudget } from "@/lib/po-helpers";
+import {
+  acquirePoComponentLocksTx,
+  releasePoComponentLocksTx,
+  serializePurchaseOrder,
+  validatePoItemsAndBudget,
+} from "@/lib/po-helpers";
 import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
 
 const PO_DETAIL_INCLUDE = {
@@ -416,6 +421,15 @@ export async function PUT(
       }
 
       if (isSubmit) {
+        await acquirePoComponentLocksTx(tx, {
+          jobId: job.id,
+          purchaseOrderId: id,
+          poNumber: existing.poNumber,
+          poStatus: "PENDING",
+          items: input.items,
+          actorUserId: session.userId,
+        });
+
         await (tx.purchaseOrderApprovalHistory as any).create({
           data: {
             purchaseOrderId: id,
@@ -425,6 +439,14 @@ export async function PUT(
             newStatus: "PENDING",
             notes: "PO updated and submitted for approval",
           },
+        });
+      } else {
+        await releasePoComponentLocksTx(tx, {
+          purchaseOrderId: id,
+          poNumber: existing.poNumber,
+          newPoStatus: "DRAFT",
+          actorUserId: session.userId,
+          reason: "Saved as DRAFT",
         });
       }
 
@@ -474,10 +496,13 @@ export async function PUT(
       data: updated,
     });
   } catch (err: any) {
-    console.error(`PUT /api/purchase-orders/${id} error:`, err);
+    const statusCode = err?.status || 500;
+    if (statusCode >= 500) {
+      console.error(`PUT /api/purchase-orders/${id} error:`, err);
+    }
     return NextResponse.json(
-      { success: false, error: err?.message || "Failed to update Purchase Order." },
-      { status: 500 }
+      { success: false, code: err?.code, error: err?.message || "Failed to update Purchase Order." },
+      { status: statusCode }
     );
   }
 }
@@ -608,6 +633,13 @@ export async function DELETE(
     }
 
     await db.$transaction(async (tx) => {
+      await releasePoComponentLocksTx(tx, {
+        purchaseOrderId: id,
+        poNumber: existing.poNumber,
+        newPoStatus: "TRASHED",
+        actorUserId: session.userId,
+        reason: "Moved to Trash",
+      });
       await (tx.purchaseOrder as any).update({
         where: { id },
         data: { deletedAt: new Date(), updatedById: session.userId },

@@ -1,7 +1,10 @@
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/prisma";
 import { Decimal, toDecimal, roundFinancial } from "@/lib/financial";
-import { PO_ACTIVE_COMMITMENT_STATUSES } from "@/lib/po-financial";
+import {
+  PO_ACTIVE_COMMITMENT_STATUSES,
+  isPoLockHoldingStatus,
+} from "@/lib/po-financial";
 import { JobCostItemBudgetInfo, PurchaseOrder } from "@/types/admin";
 
 export interface JobBudgetCalculationResult {
@@ -61,28 +64,61 @@ export async function getJobCostItemsWithPoBudget(
 
   if (!job) return null;
 
-  // Query all PO items linked to this job's cost items (or uncategorized items on this job)
-  const existingPoItems = await (db.purchaseOrderItem as any).findMany({
-    where: {
-      purchaseOrder: {
-        jobId,
-        deletedAt: null,
-        status: { notIn: ["CANCELLED", "REJECTED"] },
-        ...(excludePoId ? { id: { not: excludePoId } } : {}),
+  // Query all non-deleted PO items linked to this job's cost items + active PoComponentLock records
+  const [existingPoItems, activeLocks] = await Promise.all([
+    (db.purchaseOrderItem as any).findMany({
+      where: {
+        purchaseOrder: {
+          jobId,
+          deletedAt: null,
+          ...(excludePoId ? { id: { not: excludePoId } } : {}),
+        },
+        jobCostItemId: { not: null },
       },
-      jobCostItemId: { not: null },
-    },
-    select: {
-      jobCostItemId: true,
-      totalAmount: true,
-      purchaseOrder: {
-        select: { status: true },
+      orderBy: { createdAt: "desc" },
+      select: {
+        jobCostItemId: true,
+        totalAmount: true,
+        purchaseOrder: {
+          select: { id: true, poNumber: true, status: true },
+        },
       },
-    },
-  });
+    }),
+    (db as any).poComponentLock
+      ? (db.poComponentLock as any).findMany({
+          where: {
+            jobId,
+            ...(excludePoId ? { purchaseOrderId: { not: excludePoId } } : {}),
+          },
+          select: {
+            jobCostItemId: true,
+            purchaseOrderId: true,
+            poNumber: true,
+            poStatus: true,
+          },
+        })
+      : Promise.resolve([]),
+  ]);
 
   const committedMap = new Map<string, Decimal>();
   const draftMap = new Map<string, Decimal>();
+  const lockMap = new Map<
+    string,
+    { purchaseOrderId: string; poNumber: string; poStatus: string }
+  >();
+  const traceHistoryMap = new Map<
+    string,
+    { count: number; lastPoNumber: string; lastPoStatus: string }
+  >();
+
+  for (const lock of activeLocks || []) {
+    if (!lock?.jobCostItemId) continue;
+    lockMap.set(lock.jobCostItemId, {
+      purchaseOrderId: lock.purchaseOrderId,
+      poNumber: lock.poNumber,
+      poStatus: lock.poStatus,
+    });
+  }
 
   for (const row of existingPoItems) {
     if (!row.jobCostItemId) continue;
@@ -95,6 +131,27 @@ export async function getJobCostItemsWithPoBudget(
         row.jobCostItemId,
         (committedMap.get(row.jobCostItemId) || new Decimal(0)).plus(amt)
       );
+    }
+
+    if (isPoLockHoldingStatus(poStatus) && !lockMap.has(row.jobCostItemId)) {
+      lockMap.set(row.jobCostItemId, {
+        purchaseOrderId: row.purchaseOrder.id,
+        poNumber: row.purchaseOrder.poNumber,
+        poStatus,
+      });
+    }
+
+    if (poStatus !== "DRAFT") {
+      const existingTrace = traceHistoryMap.get(row.jobCostItemId);
+      if (!existingTrace) {
+        traceHistoryMap.set(row.jobCostItemId, {
+          count: 1,
+          lastPoNumber: row.purchaseOrder.poNumber,
+          lastPoStatus: poStatus,
+        });
+      } else {
+        existingTrace.count += 1;
+      }
     }
   }
 
@@ -116,6 +173,16 @@ export async function getJobCostItemsWithPoBudget(
     committedPoTotal = committedPoTotal.plus(committed);
     draftPoTotal = draftPoTotal.plus(draft);
 
+    const activeLock = lockMap.get(rawItem.id) || null;
+    const priorTrace = traceHistoryMap.get(rawItem.id) || null;
+    const isLockedByPendingPo = Boolean(activeLock);
+    const componentAvailabilityStatus: "AVAILABLE" | "PENDING_PO_TRACE" | "AVAILABLE_AGAIN" =
+      isLockedByPendingPo
+        ? "PENDING_PO_TRACE"
+        : priorTrace && priorTrace.count > 0
+        ? "AVAILABLE_AGAIN"
+        : "AVAILABLE";
+
     const info: JobCostItemBudgetInfo = {
       id: rawItem.id,
       jobId: job.id,
@@ -131,6 +198,14 @@ export async function getJobCostItemsWithPoBudget(
       draftPoAmount: draft.toNumber(),
       remainingBudget: remaining.toNumber(),
       isFullyAllocated: remaining.lte(0),
+      isLockedByPendingPo,
+      lockedByPoId: activeLock?.purchaseOrderId || null,
+      lockedByPoNumber: activeLock?.poNumber || null,
+      lockedByPoStatus: activeLock?.poStatus || null,
+      priorPoTraceCount: priorTrace?.count || 0,
+      lastPoTraceNumber: priorTrace?.lastPoNumber || null,
+      lastPoTraceStatus: priorTrace?.lastPoStatus || null,
+      componentAvailabilityStatus,
     };
     itemsById.set(info.id, info);
     return info;
@@ -470,6 +545,16 @@ export async function validatePoItemsAndBudget(params: {
         };
       }
 
+      if (costItemInfo.isLockedByPendingPo && costItemInfo.lockedByPoId !== excludePoId) {
+        return {
+          valid: false,
+          status: 409,
+          code: "COMPONENT_LOCKED_BY_PENDING_PO",
+          error: `Component "${costItemInfo.description}" is currently locked by pending Purchase Order ${costItemInfo.lockedByPoNumber || "PO Trace"} awaiting decision. Wait until it is approved or rejected before selecting it again.`,
+          budgetOverrideUsed: false,
+        };
+      }
+
       requestedByCostItem.set(
         it.jobCostItemId,
         (requestedByCostItem.get(it.jobCostItemId) || new Decimal(0)).plus(lineAmount)
@@ -616,4 +701,196 @@ export async function syncPurchaseOrderInvoicedTotalsTx(
       },
     });
   }
+}
+
+/**
+ * Pure helper extracting sorted unique non-additional JobCostItem IDs from PO lines.
+ */
+export function extractLockablePoCostItemIds(
+  items: Array<{ jobCostItemId?: string | null; isAdditionalItem?: boolean }>
+): string[] {
+  const set = new Set<string>();
+  for (const it of items || []) {
+    if (!it || it.isAdditionalItem || !it.jobCostItemId) continue;
+    set.add(String(it.jobCostItemId));
+  }
+  return Array.from(set).sort();
+}
+
+/**
+ * Acquires database row-level locks on targeted JobCostItems (`FOR UPDATE`) and
+ * writes `PoComponentLock` rows inside a Prisma transaction so two users cannot
+ * simultaneously submit pending POs against the same Job component.
+ */
+export async function acquirePoComponentLocksTx(
+  tx: Prisma.TransactionClient | any,
+  {
+    jobId,
+    purchaseOrderId,
+    poNumber,
+    poStatus = "PENDING",
+    items,
+    actorUserId,
+  }: {
+    jobId: string;
+    purchaseOrderId: string;
+    poNumber: string;
+    poStatus?: string;
+    items: Array<{ jobCostItemId?: string | null; isAdditionalItem?: boolean }>;
+    actorUserId?: string | null;
+  }
+): Promise<string[]> {
+  const costItemIds = extractLockablePoCostItemIds(items);
+
+  // Release any stale locks previously held by this PO (e.g. edited lines)
+  if ((tx as any).poComponentLock) {
+    await (tx.poComponentLock as any).deleteMany({
+      where: { purchaseOrderId },
+    });
+  }
+
+  if (costItemIds.length === 0) {
+    return [];
+  }
+
+  // Deterministic PostgreSQL row-level serialization across concurrent PO submissions
+  await tx.$queryRaw`
+    SELECT id FROM "job_cost_items"
+    WHERE id IN (${Prisma.join(costItemIds)})
+    ORDER BY id ASC
+    FOR UPDATE
+  `;
+
+  if ((tx as any).poComponentLock) {
+    const conflicts = await (tx.poComponentLock as any).findMany({
+      where: {
+        jobCostItemId: { in: costItemIds },
+        purchaseOrderId: { not: purchaseOrderId },
+      },
+      include: {
+        jobCostItem: { select: { description: true } },
+      },
+    });
+    if (conflicts.length > 0) {
+      const c = conflicts[0];
+      throw Object.assign(
+        new Error(
+          `Component "${c.jobCostItem?.description || c.jobCostItemId}" is already locked by pending Purchase Order ${c.poNumber} awaiting approval.`
+        ),
+        { status: 409, code: "COMPONENT_LOCKED_BY_PENDING_PO" }
+      );
+    }
+  }
+
+  // Double-check against any PENDING / UNDER_REVIEW PO items (even if created before lock migration)
+  const pendingConflicts = await (tx.purchaseOrderItem as any).findMany({
+    where: {
+      jobCostItemId: { in: costItemIds },
+      purchaseOrderId: { not: purchaseOrderId },
+      purchaseOrder: {
+        deletedAt: null,
+        status: { in: ["PENDING", "UNDER_REVIEW"] },
+      },
+    },
+    include: {
+      jobCostItem: { select: { description: true } },
+      purchaseOrder: { select: { poNumber: true } },
+    },
+    take: 1,
+  });
+
+  if (pendingConflicts.length > 0) {
+    const pc = pendingConflicts[0];
+    throw Object.assign(
+      new Error(
+        `Component "${pc.jobCostItem?.description || pc.particular}" is already awaiting decision on Purchase Order ${pc.purchaseOrder?.poNumber || "PENDING"}.`
+      ),
+      { status: 409, code: "COMPONENT_LOCKED_BY_PENDING_PO" }
+    );
+  }
+
+  if ((tx as any).poComponentLock) {
+    for (const cid of costItemIds) {
+      await (tx.poComponentLock as any).create({
+        data: {
+          jobId,
+          jobCostItemId: cid,
+          purchaseOrderId,
+          poNumber,
+          poStatus,
+          lockedById: actorUserId || null,
+        },
+      });
+    }
+  }
+
+  await (tx.purchaseOrderAuditLog as any).create({
+    data: {
+      purchaseOrderId,
+      userId: actorUserId || null,
+      action: "COMPONENT_LOCKED",
+      reason: `Locked ${costItemIds.length} Job cost component(s) while ${poNumber} is ${poStatus}.`,
+      newData: {
+        lockedCostItemIds: costItemIds,
+        poNumber,
+        poStatus,
+      },
+    },
+  });
+
+  return costItemIds;
+}
+
+/**
+ * Releases any `PoComponentLock` rows held by a Purchase Order once it leaves
+ * active pending review (`APPROVED`, `REJECTED`, `CANCELLED`, `DRAFT`, or deleted),
+ * while preserving all historical PO and approval records.
+ */
+export async function releasePoComponentLocksTx(
+  tx: Prisma.TransactionClient | any,
+  {
+    purchaseOrderId,
+    poNumber,
+    newPoStatus,
+    actorUserId,
+    reason,
+  }: {
+    purchaseOrderId: string;
+    poNumber?: string | null;
+    newPoStatus: string;
+    actorUserId?: string | null;
+    reason?: string | null;
+  }
+): Promise<number> {
+  if (!(tx as any).poComponentLock) return 0;
+
+  const existingLocks = await (tx.poComponentLock as any).findMany({
+    where: { purchaseOrderId },
+    select: { jobCostItemId: true },
+  });
+
+  if (!existingLocks || existingLocks.length === 0) return 0;
+
+  await (tx.poComponentLock as any).deleteMany({
+    where: { purchaseOrderId },
+  });
+
+  await (tx.purchaseOrderAuditLog as any).create({
+    data: {
+      purchaseOrderId,
+      userId: actorUserId || null,
+      action: "COMPONENT_RELEASED",
+      reason:
+        reason ||
+        `Released ${existingLocks.length} Job cost component(s) after ${poNumber || "PO"} transitioned to ${newPoStatus}.`,
+      previousData: {
+        releasedCostItemIds: existingLocks.map((l: any) => l.jobCostItemId),
+      },
+      newData: {
+        newPoStatus,
+      },
+    },
+  });
+
+  return existingLocks.length;
 }

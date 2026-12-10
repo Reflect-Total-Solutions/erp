@@ -109,6 +109,14 @@ const NAV_ITEMS: NavItem[] = [
     action: "view",
   },
   {
+    name: "Employee Reimbursements",
+    href: "/admin/employee-reimbursements",
+    icon: CreditCard,
+    exact: false,
+    module: "iouSettlements",
+    action: "viewReimbursements",
+  },
+  {
     name: "Additional Approval",
     href: "/admin/additional-approvals",
     icon: AlertTriangle,

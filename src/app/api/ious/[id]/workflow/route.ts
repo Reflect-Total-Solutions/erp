@@ -51,10 +51,12 @@ export async function POST(
     issueMethod,
     issueReference,
     issueDate,
+    advanceOverrideReason,
     reason,
     notes,
   } = parsed.data;
   const trimmedReason = (reason || "").trim();
+  const trimmedOverrideReason = (advanceOverrideReason || trimmedReason || "").trim();
   const trimmedNotes = (notes || "").trim();
 
   const permMap: Record<string, ERPAction> = {
@@ -89,6 +91,8 @@ export async function POST(
   try {
     const db = getPrisma();
     const isAdmin = session.roles?.some((r) => r.toLowerCase() === "admin");
+    const canOverrideAdvanceAmount =
+      isAdmin || (await checkSessionPermission(session, "ious", "overrideAdvanceAmount"));
 
     const updatedIou = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "ious" WHERE id = ${id} FOR UPDATE`;
@@ -188,11 +192,22 @@ export async function POST(
             status: 422,
           });
         }
-        if (approvedDec.gt(roundFinancial(iou.amountRequested, 2)) && !trimmedReason) {
-          throw Object.assign(
-            new Error("Provide a reason when approving an amount higher than requested."),
-            { status: 422 }
-          );
+        if (approvedDec.gt(roundFinancial(iou.amountRequested, 2))) {
+          if (!canOverrideAdvanceAmount) {
+            throw Object.assign(
+              new Error(
+                "Forbidden: You do not have 'Override Advance Amount' permission to approve more than the requested amount."
+              ),
+              { status: 403 }
+            );
+          }
+          if (trimmedOverrideReason.length < 3) {
+            throw Object.assign(
+              new Error("Provide a mandatory explanation when approving an amount higher than requested."),
+              { status: 422 }
+            );
+          }
+          extraData.advanceOverrideReason = trimmedOverrideReason;
         }
 
         // Persist component-level approvedAmount baseline for Additional Cost overrun detection
@@ -269,6 +284,7 @@ export async function POST(
           );
         }
         const approvedDec = roundFinancial(iou.amountApproved, 2);
+        const requestedDec = roundFinancial(iou.amountRequested, 2);
         const issuedDec =
           amountIssued !== undefined ? roundFinancial(amountIssued, 2) : approvedDec;
         if (issuedDec.lte(0)) {
@@ -276,13 +292,24 @@ export async function POST(
             status: 422,
           });
         }
-        if (issuedDec.gt(approvedDec)) {
-          throw Object.assign(
-            new Error(
-              `Issued amount (${issuedDec.toFixed(2)}) cannot exceed approved amount (${approvedDec.toFixed(2)}).`
-            ),
-            { status: 422 }
-          );
+        if (issuedDec.gt(approvedDec) || issuedDec.gt(requestedDec)) {
+          if (!canOverrideAdvanceAmount) {
+            throw Object.assign(
+              new Error(
+                `Issued amount (${issuedDec.toFixed(2)}) exceeds authorized/requested advance (${Decimal.min(approvedDec, requestedDec).toFixed(2)}) and requires "Override Advance Amount" permission.`
+              ),
+              { status: 403 }
+            );
+          }
+          if (trimmedOverrideReason.length < 3) {
+            throw Object.assign(
+              new Error(
+                `Mandatory explanation required when actual advance issued (${issuedDec.toFixed(2)}) exceeds approved/requested amount (${requestedDec.toFixed(2)}).`
+              ),
+              { status: 422 }
+            );
+          }
+          extraData.advanceOverrideReason = trimmedOverrideReason;
         }
         let issuedAtDate = now;
         if (issueDate) {

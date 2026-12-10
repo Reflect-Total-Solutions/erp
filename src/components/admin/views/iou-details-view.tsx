@@ -31,7 +31,11 @@ import {
 import { useAdminData } from "@/context/admin-data-context";
 import { ApprovalWorkflowTracker } from "@/components/admin/approvals/approval-workflow-tracker";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
 import { Modal } from "@/components/admin/ui/modal";
+import * as XLSX from "xlsx";
+import { generateIouRequestWorkbook } from "@/lib/iou-excel-generator";
+import { Printer, FileSpreadsheet } from "lucide-react";
 import {
   AttachmentPreviewModal,
   PreviewableAttachment,
@@ -73,6 +77,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
   const [wfAmountApproved, setWfAmountApproved] = useState("");
   const [wfCompApprovedMap, setWfCompApprovedMap] = useState<Record<string, string>>({});
   const [wfAmountIssued, setWfAmountIssued] = useState("");
+  const [wfAdvanceOverrideReason, setWfAdvanceOverrideReason] = useState("");
   const [wfIssueMethod, setWfIssueMethod] = useState("Cash");
   const [wfIssueRef, setWfIssueRef] = useState("");
   const [wfIssueDate, setWfIssueDate] = useState(() => new Date().toISOString().split("T")[0]);
@@ -149,6 +154,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
     }
     setWfCompApprovedMap(compMap);
     setWfAmountIssued(String(iou.amountApproved || iou.amountRequested || 0));
+    setWfAdvanceOverrideReason(iou.advanceOverrideReason || "");
     setWfIssueMethod("Cash");
     setWfIssueRef("");
     setWfIssueDate(new Date().toISOString().split("T")[0]);
@@ -184,6 +190,9 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
         payload.issueMethod = wfIssueMethod;
         payload.issueReference = wfIssueRef.trim() || undefined;
         payload.issueDate = wfIssueDate;
+        if (wfAdvanceOverrideReason.trim()) {
+          payload.advanceOverrideReason = wfAdvanceOverrideReason.trim();
+        }
       }
 
       const res = await fetch(`/api/ious/${iou.id}/workflow`, {
@@ -386,6 +395,14 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
 
   return (
     <div className="space-y-5">
+      <CompanyPrintHeader
+        title={`IOU Advance Request & Settlement Summary — ${iou.iouNumber}`}
+        subtitle={`Job: ${iou.jobCode} — ${iou.jobName} | Employee: ${iou.requestedByName}`}
+        rightLines={[
+          `IOU Date: ${iou.iouDate}`,
+          `Status: ${iou.status}`,
+        ]}
+      />
       {/* Top Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-slate-200">
         <div className="space-y-1">
@@ -419,7 +436,26 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
         </div>
 
         {/* Action Toolbar */}
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap print:hidden">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Printer className="h-3.5 w-3.5 text-slate-500" />
+            <span>Print / PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const wb = generateIouRequestWorkbook(iou);
+              XLSX.writeFile(wb, `${iou.iouNumber.replace(/[^a-zA-Z0-9_-]/g, "_")}_IOU.xlsx`);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>Excel</span>
+          </button>
           <button
             type="button"
             onClick={() => void fetchIou()}
@@ -620,6 +656,11 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
           {iou.notes && (
             <p className="text-xs text-slate-600">
               <strong>Notes:</strong> {iou.notes}
+            </p>
+          )}
+          {iou.advanceOverrideReason && (
+            <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+              <strong>Advance Override Explanation:</strong> {iou.advanceOverrideReason}
             </p>
           )}
           {iou.rejectionReason && (
@@ -1233,6 +1274,26 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                   />
                 </div>
               </div>
+              {(Number(wfAmountIssued || 0) > Number(iou.amountRequested || 0) ||
+                Number(wfAmountIssued || 0) > Number(iou.amountApproved || 0)) && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 space-y-1.5">
+                  <label className="block text-xs font-bold text-amber-900">
+                    Mandatory Advance Override Explanation <span className="text-rose-600">*</span>
+                  </label>
+                  <p className="text-[11px] text-amber-800">
+                    Actual advance (LKR {Number(wfAmountIssued || 0).toFixed(2)}) exceeds the original
+                    requested/approved amount ({formatCurrency(iou.amountRequested)}). An authorized explanation
+                    is required.
+                  </p>
+                  <textarea
+                    rows={2}
+                    value={wfAdvanceOverrideReason}
+                    onChange={(e) => setWfAdvanceOverrideReason(e.target.value)}
+                    placeholder="Explain why actual advance exceeds requested amount..."
+                    className="w-full rounded-lg border border-amber-300 bg-white p-2 text-xs"
+                  />
+                </div>
+              )}
             </>
           )}
 

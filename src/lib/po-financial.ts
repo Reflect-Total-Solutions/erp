@@ -16,9 +16,20 @@ export const PO_STATUSES = {
 
 export const PO_ACTIVE_COMMITMENT_STATUSES = [
   "PENDING",
+  "UNDER_REVIEW",
   "APPROVED",
   "ISSUED",
 ];
+
+export const PO_COMPONENT_LOCKING_STATUSES = [
+  "PENDING",
+  "UNDER_REVIEW",
+];
+
+export function isPoLockHoldingStatus(status?: string | null): boolean {
+  if (!status) return false;
+  return PO_COMPONENT_LOCKING_STATUSES.includes(status.trim().toUpperCase());
+}
 
 export const PO_ELIGIBLE_FOR_INVOICE_STATUSES = [
   "APPROVED",

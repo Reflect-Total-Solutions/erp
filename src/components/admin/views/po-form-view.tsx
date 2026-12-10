@@ -567,6 +567,16 @@ export function PoFormView({ mode, poId, initialJobId }: PoFormViewProps) {
 
   // Add Job Cost Item into PO Line Items
   const handleAddCostItemToPo = (costItem: JobCostItemBudgetInfo) => {
+    if (costItem.isLockedByPendingPo) {
+      showToast(
+        "Component Temporarily Locked",
+        `"${costItem.description}" is currently awaiting decision on ${
+          costItem.lockedByPoNumber || "a pending PO Trace"
+        }. It will become available again once approved or rejected.`,
+        "error"
+      );
+      return;
+    }
     const qty = costItem.quantity > 0 ? costItem.quantity : 1;
     // Suggest unit cost matching either original rate or adjusted to remaining budget if partially committed
     const suggestedUnitCost =
@@ -603,7 +613,7 @@ export function PoFormView({ mode, poId, initialJobId }: PoFormViewProps) {
     const additions: FormLineItem[] = [];
     jobCostData.categories.forEach((cat) => {
       cat.items.forEach((ci) => {
-        if (alreadyAddedIds.has(ci.id) || ci.remainingBudget <= 0) return;
+        if (alreadyAddedIds.has(ci.id) || ci.isLockedByPendingPo || ci.remainingBudget <= 0) return;
         const qty = ci.quantity > 0 ? ci.quantity : 1;
         const suggestedUnitCost =
           ci.committedPoAmount > 0
@@ -1661,10 +1671,14 @@ export function PoFormView({ mode, poId, initialJobId }: PoFormViewProps) {
                         <div className="divide-y divide-slate-100">
                           {filteredCatItems.map((ci) => {
                             const isAlreadyInPo = items.some((row) => row.jobCostItemId === ci.id);
+                            const isLocked = Boolean(ci.isLockedByPendingPo);
+                            const availStatus = ci.componentAvailabilityStatus || "AVAILABLE";
                             return (
                               <div
                                 key={ci.id}
-                                className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50"
+                                className={`px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                  isLocked ? "bg-slate-50/90 opacity-75" : "hover:bg-slate-50"
+                                }`}
                               >
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -1676,7 +1690,26 @@ export function PoFormView({ mode, poId, initialJobId }: PoFormViewProps) {
                                         {ci.rcNrc}
                                       </span>
                                     )}
-                                    {ci.isFullyAllocated && (
+                                    {availStatus === "PENDING_PO_TRACE" ? (
+                                      <span
+                                        className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200"
+                                        title={`Temporarily disabled until ${ci.lockedByPoNumber || "pending PO"} is approved or rejected`}
+                                      >
+                                        Pending PO Trace ({ci.lockedByPoNumber || "Pending Approval"})
+                                      </span>
+                                    ) : availStatus === "AVAILABLE_AGAIN" ? (
+                                      <span
+                                        className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-200"
+                                        title={`Previously in ${ci.lastPoTraceNumber || "PO"} (${ci.lastPoTraceStatus || "Completed"}) — released for selection`}
+                                      >
+                                        Available Again ({ci.priorPoTraceCount || 1} prior trace)
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        Available
+                                      </span>
+                                    )}
+                                    {ci.isFullyAllocated && !isLocked && (
                                       <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200">
                                         Fully Committed
                                       </span>
@@ -1711,14 +1744,23 @@ export function PoFormView({ mode, poId, initialJobId }: PoFormViewProps) {
                                 <button
                                   type="button"
                                   onClick={() => handleAddCostItemToPo(ci)}
-                                  disabled={ci.remainingBudget <= 0 && !canOverrideBudget}
+                                  disabled={isLocked || (ci.remainingBudget <= 0 && !canOverrideBudget)}
+                                  title={
+                                    isLocked
+                                      ? `Disabled while ${ci.lockedByPoNumber || "PO Trace"} awaits approval`
+                                      : undefined
+                                  }
                                   className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                                    isAlreadyInPo
+                                    isLocked
+                                      ? "bg-slate-100 text-slate-500 border border-slate-200"
+                                      : isAlreadyInPo
                                       ? "bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
                                       : "bg-blue-600 text-white hover:bg-blue-700"
                                   }`}
                                 >
-                                  {isAlreadyInPo ? (
+                                  {isLocked ? (
+                                    <span>Locked (Pending)</span>
+                                  ) : isAlreadyInPo ? (
                                     <>
                                       <Check className="h-3.5 w-3.5" />
                                       <span>Added (Add Again)</span>

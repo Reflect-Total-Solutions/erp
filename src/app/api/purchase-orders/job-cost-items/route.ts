@@ -15,7 +15,8 @@ export async function GET(req: NextRequest) {
   const canAccess =
     (await checkSessionPermission(session, "purchaseOrders", "view")) ||
     (await checkSessionPermission(session, "purchaseOrders", "create")) ||
-    (await checkSessionPermission(session, "purchaseOrders", "edit"));
+    (await checkSessionPermission(session, "purchaseOrders", "edit")) ||
+    (await checkSessionPermission(session, "purchaseOrders", "viewComponentAvailability"));
 
   if (!canAccess) {
     return NextResponse.json({ success: false, error: "Forbidden." }, { status: 403 });

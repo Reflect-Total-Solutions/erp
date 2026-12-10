@@ -18,6 +18,7 @@ import {
   PurchaseOrderSettings,
 } from "@/types/admin";
 import { formatCurrency, roundFinancial } from "@/lib/financial";
+import { getCompanyBranding } from "@/lib/company-info";
 import { StatusBadge } from "@/components/admin/ui/badge";
 
 export interface PoPreviewProps {
@@ -88,12 +89,12 @@ export function PoDocumentPreview({
 
   const currency = po.currency || settings?.defaultCurrency || "LKR";
   const currencyPrefix = currency === "LKR" ? "Rs. " : `${currency} `;
-  const companyName = settings?.companyName || "Reflect Total Solutions (Pvt) Ltd.";
-  const companyAddress =
-    settings?.companyAddress || "13/2, Sri Dharmapala MW, Mount Lavinia, Sri Lanka.";
-  const companyRegNo = settings?.companyRegNo || "";
-  const companyEmail = settings?.companyEmail || "";
-  const companyPhone = settings?.companyPhone || "";
+  const brand = getCompanyBranding(settings);
+  const companyName = brand.name;
+  const companyAddress = brand.address;
+  const companyRegNo = settings?.companyRegNo ?? brand.regNo;
+  const companyEmail = brand.email;
+  const companyPhone = brand.phone;
 
   const items = useMemo(() => po.items || [], [po.items]);
 
@@ -240,6 +241,7 @@ export function PoDocumentPreview({
         <div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #0f172a;padding-bottom:10px;margin-bottom:14px;">
           <div>
             <h2 style="margin:0;font-size:16px;color:#0f172a;">${escapeHtml(companyName)}</h2>
+            <p style="margin:2px 0 0;font-size:11px;color:#475569;">${escapeHtml(companyAddress)}</p>
             <p style="margin:2px 0 0;font-size:12px;font-weight:bold;color:#1d4ed8;">SHEET 2: DEPARTMENT COST & QUANTITY ALLOCATION</p>
           </div>
           <div style="text-align:right;font-size:11px;">

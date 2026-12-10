@@ -7,6 +7,7 @@ import { logAuditEvent } from "@/lib/audit";
 import { Decimal, roundFinancial } from "@/lib/financial";
 import { parseDateKeyToUtcMidnight, toDateKey } from "@/lib/supplier-payment-date";
 import { validateAttachmentBuffer } from "@/lib/file-validation";
+import { COMPANY_NAME_UPPER, COMPANY_ADDRESS } from "@/lib/company-info";
 import {
   IOU_SETTLEMENTS_BUCKET,
   cleanupOrphanedStorageFiles,
@@ -15,13 +16,17 @@ import {
 import { iouSettlementCreateSchema } from "@/lib/validations/iou";
 import {
   computeSettlementLineAmount,
+  computeSettlementReimbursementSummary,
   isIouEligibleForSettlement,
+  normalizeExpensePaymentSourceAllocation,
 } from "@/lib/iou-calculations";
 import {
   buildSettlementVisibilityWhere,
   canUserAccessIouRecord,
   checkIouExpenseDuplicateRisks,
+  dispatchEmployeeReimbursementNotificationsTx,
   generateNextSettlementNumberTx,
+  getFinanceReimbursementUserIdsTx,
   recalculateIouFinancesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
@@ -141,6 +146,8 @@ export async function GET(req: NextRequest) {
             select: {
               id: true,
               iouNumber: true,
+              amountRequested: true,
+              amountApproved: true,
               amountIssued: true,
               totalReturnedAmount: true,
               remainingBalance: true,
@@ -151,13 +158,29 @@ export async function GET(req: NextRequest) {
           job: {
             select: { id: true, jobCode: true, name: true, clientName: true, status: true },
           },
-          employee: { select: { id: true, name: true, email: true } },
+          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
           createdBy: { select: { id: true, name: true } },
           submittedBy: { select: { id: true, name: true } },
           approvedBy: { select: { id: true, name: true } },
           items: {
             where: { status: "ACTIVE" },
-            select: { id: true, isUnbudgeted: true, amount: true, status: true },
+            select: {
+              id: true,
+              isUnbudgeted: true,
+              amount: true,
+              paymentSource: true,
+              companyAdvanceAmount: true,
+              personalMoneyAmount: true,
+              status: true,
+            },
+          },
+          employeeReimbursementPayments: {
+            orderBy: { paymentDate: "desc" },
+            include: {
+              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+              createdBy: { select: { id: true, name: true } },
+              reversedBy: { select: { id: true, name: true } },
+            },
           },
           attachments: {
             where: { deletedAt: null },
@@ -206,7 +229,14 @@ export async function GET(req: NextRequest) {
 
       const csvContent =
         "\uFEFF" +
-        [headers.map(csvCell).join(","), ...csvRows.map((r: string[]) => r.join(","))].join("\r\n");
+        [
+          [COMPANY_NAME_UPPER].map(csvCell).join(","),
+          [COMPANY_ADDRESS].map(csvCell).join(","),
+          ["IOU SETTLEMENT REGISTER"].map(csvCell).join(","),
+          "",
+          headers.map(csvCell).join(","),
+          ...csvRows.map((r: string[]) => r.join(",")),
+        ].join("\r\n");
 
       return new NextResponse(csvContent, {
         status: 200,
@@ -449,6 +479,35 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const alloc = normalizeExpensePaymentSourceAllocation({
+        amount: amtDec.toNumber(),
+        paymentSource: rawItem.paymentSource,
+        companyAdvanceAmount: rawItem.companyAdvanceAmount,
+        personalMoneyAmount: rawItem.personalMoneyAmount,
+      });
+      if (!alloc.valid) {
+        return NextResponse.json(
+          { success: false, error: `Line #${rowNumber}: ${alloc.error}` },
+          { status: 422 }
+        );
+      }
+      if (alloc.personalMoneyAmount.gt(0)) {
+        const canRecordPersonal = await checkSessionPermission(
+          session,
+          "iouSettlements",
+          "recordPersonalContribution"
+        );
+        if (!canRecordPersonal) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Forbidden: You do not have permission to record Employee Personal Contributions.`,
+            },
+            { status: 403 }
+          );
+        }
+      }
+
       let resolvedCategoryId = rawItem.jobCostCategoryId || null;
       let resolvedCategoryName = rawItem.jobCostCategoryName || null;
       let resolvedCostItemId = rawItem.jobCostItemId || null;
@@ -499,6 +558,9 @@ export async function POST(req: NextRequest) {
             : null,
         amountNum: amtDec.toNumber(),
         amountStr: amtDec.toFixed(2),
+        paymentSource: alloc.paymentSource,
+        companyAdvanceAmountStr: alloc.companyAdvanceAmount.toFixed(2),
+        personalMoneyAmountStr: alloc.personalMoneyAmount.toFixed(2),
         notes: rawItem.notes?.trim() || null,
       });
     }
@@ -597,9 +659,17 @@ export async function POST(req: NextRequest) {
     const targetStatus = submitImmediately ? "SUBMITTED" : "DRAFT";
     const totalExpenseFixed = roundFinancial(totalExpenseDec, 2).toFixed(2);
     const now = new Date();
+    const initialReimbSummary = computeSettlementReimbursementSummary({
+      iouAmountIssued: iou.amountIssued,
+      items: normalizedItems.map((ni) => ({
+        status: "ACTIVE",
+        amount: ni.amountNum,
+        paymentSource: ni.paymentSource,
+        companyAdvanceAmount: ni.companyAdvanceAmountStr,
+        personalMoneyAmount: ni.personalMoneyAmountStr,
+      })),
+    });
 
-    // Generate next settlement number & upload files first OR upload with generated folder tag;
-    // since create allocates atomic sequence, allocate sequence inside tx and roll back storage if DB fails.
     const createdSettlementId = await db.$transaction(async (tx) => {
       const settlementNumber = await generateNextSettlementNumberTx(tx);
 
@@ -612,6 +682,12 @@ export async function POST(req: NextRequest) {
           settlementDate: settleDateObj,
           status: targetStatus,
           totalExpenseAmount: totalExpenseFixed,
+          companyAdvanceUtilized: initialReimbSummary.companyAdvanceUtilized.toFixed(2),
+          employeePersonalContribution: initialReimbSummary.employeePersonalContribution.toFixed(2),
+          unusedCompanyAdvance: initialReimbSummary.unusedCompanyAdvance.toFixed(2),
+          reimbursementPaidAmount: "0.00",
+          employeeReimbursementPayable: initialReimbSummary.employeePersonalContribution.toFixed(2),
+          reimbursementStatus: initialReimbSummary.reimbursementStatus,
           notes: notes?.trim() || null,
           submittedById: submitImmediately ? session.userId : null,
           submittedAt: submitImmediately ? now : null,
@@ -641,6 +717,9 @@ export async function POST(req: NextRequest) {
             unit: ni.unit,
             unitPrice: ni.unitPrice,
             amount: ni.amountStr,
+            paymentSource: ni.paymentSource,
+            companyAdvanceAmount: ni.companyAdvanceAmountStr,
+            personalMoneyAmount: ni.personalMoneyAmountStr,
             notes: ni.notes,
             status: "ACTIVE",
           },
@@ -764,6 +843,28 @@ export async function POST(req: NextRequest) {
           jobId: iou.jobId,
           submittedById: session.userId,
         });
+
+        if (initialReimbSummary.employeePersonalContribution > 0) {
+          const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
+          await dispatchEmployeeReimbursementNotificationsTx(tx, {
+            userIds: financeUserIds,
+            type: "EMPLOYEE_REIMBURSEMENT_CREATED",
+            title: `Employee Reimbursement Payable — ${settlementNumber}`,
+            message: `${iou.requestedBy?.name || "Employee"} spent LKR ${initialReimbSummary.employeePersonalContribution.toFixed(
+              2
+            )} of personal funds on ${settlementNumber} (${iou.job.jobCode}).`,
+            linkUrl: `/admin/iou-settlements/${created.id}`,
+            dedupKeyPrefix: `ermb:created:${created.id}`,
+            metadata: {
+              settlementId: created.id,
+              settlementNumber,
+              iouId: iou.id,
+              jobId: iou.jobId,
+              employeeId: iou.requestedById,
+              amountPayable: initialReimbSummary.employeePersonalContribution,
+            },
+          });
+        }
       }
 
       return created.id;
@@ -772,14 +873,31 @@ export async function POST(req: NextRequest) {
     const fullCreated = await (db.iouSettlement as any).findUnique({
       where: { id: createdSettlementId },
       include: {
-        iou: { select: { id: true, iouNumber: true, amountIssued: true, remainingBalance: true } },
+        iou: {
+          select: {
+            id: true,
+            iouNumber: true,
+            amountRequested: true,
+            amountApproved: true,
+            amountIssued: true,
+            remainingBalance: true,
+          },
+        },
         job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-        employee: { select: { id: true, name: true, email: true } },
+        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
         items: {
           orderBy: { rowNumber: "asc" },
           include: { attachments: { where: { deletedAt: null } } },
         },
         attachments: { where: { deletedAt: null } },
+        employeeReimbursementPayments: {
+          orderBy: { paymentDate: "desc" },
+          include: {
+            employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+            createdBy: { select: { id: true, name: true } },
+            reversedBy: { select: { id: true, name: true } },
+          },
+        },
       },
     });
 

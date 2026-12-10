@@ -10,7 +10,10 @@ import {
   cleanupOrphanedStorageFiles,
 } from "@/lib/supabase";
 import { iouSettlementUpdateSchema } from "@/lib/validations/iou";
-import { computeSettlementLineAmount } from "@/lib/iou-calculations";
+import {
+  computeSettlementLineAmount,
+  normalizeExpensePaymentSourceAllocation,
+} from "@/lib/iou-calculations";
 import {
   canUserAccessSettlementRecord,
   checkIouExpenseDuplicateRisks,
@@ -40,7 +43,7 @@ export async function GET(
       include: {
         iou: {
           include: {
-            requestedBy: { select: { id: true, name: true, email: true } },
+            requestedBy: { select: { id: true, name: true, email: true, employeeCode: true } },
             settlements: {
               where: { deletedAt: null },
               select: { id: true, settlementNumber: true, status: true, totalExpenseAmount: true },
@@ -62,7 +65,7 @@ export async function GET(
             date: true,
           },
         },
-        employee: { select: { id: true, name: true, email: true } },
+        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
         createdBy: { select: { id: true, name: true } },
         submittedBy: { select: { id: true, name: true } },
         approvedBy: { select: { id: true, name: true } },
@@ -80,6 +83,14 @@ export async function GET(
         attachments: {
           where: { deletedAt: null },
           include: { uploadedBy: { select: { id: true, name: true } } },
+        },
+        employeeReimbursementPayments: {
+          orderBy: { paymentDate: "desc" },
+          include: {
+            employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+            createdBy: { select: { id: true, name: true } },
+            reversedBy: { select: { id: true, name: true } },
+          },
         },
         auditLogs: {
           orderBy: { createdAt: "desc" },
@@ -264,6 +275,35 @@ export async function PATCH(
         );
       }
 
+      const alloc = normalizeExpensePaymentSourceAllocation({
+        amount: amtDec.toNumber(),
+        paymentSource: rawItem.paymentSource,
+        companyAdvanceAmount: rawItem.companyAdvanceAmount,
+        personalMoneyAmount: rawItem.personalMoneyAmount,
+      });
+      if (!alloc.valid) {
+        return NextResponse.json(
+          { success: false, error: `Line #${rowNumber}: ${alloc.error}` },
+          { status: 422 }
+        );
+      }
+      if (alloc.personalMoneyAmount.gt(0)) {
+        const canRecordPersonal = await checkSessionPermission(
+          session,
+          "iouSettlements",
+          "recordPersonalContribution"
+        );
+        if (!canRecordPersonal) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Forbidden: You do not have permission to record Employee Personal Contributions.`,
+            },
+            { status: 403 }
+          );
+        }
+      }
+
       let resolvedCategoryId = rawItem.jobCostCategoryId || null;
       let resolvedCategoryName = rawItem.jobCostCategoryName || null;
       let resolvedCostItemId = rawItem.jobCostItemId || null;
@@ -313,6 +353,9 @@ export async function PATCH(
             ? roundFinancial(rawItem.unitPrice, 2).toFixed(2)
             : null,
         amountDec: amtDec,
+        paymentSource: alloc.paymentSource,
+        companyAdvanceAmountStr: alloc.companyAdvanceAmount.toFixed(2),
+        personalMoneyAmountStr: alloc.personalMoneyAmount.toFixed(2),
         notes: rawItem.notes?.trim() || null,
       });
     }
@@ -419,6 +462,9 @@ export async function PATCH(
               unit: ni.unit,
               unitPrice: ni.unitPrice,
               amount: ni.amountDec.toFixed(2),
+              paymentSource: ni.paymentSource,
+              companyAdvanceAmount: ni.companyAdvanceAmountStr,
+              personalMoneyAmount: ni.personalMoneyAmountStr,
               notes: ni.notes,
               status: "ACTIVE",
             },
@@ -443,6 +489,9 @@ export async function PATCH(
               unit: ni.unit,
               unitPrice: ni.unitPrice,
               amount: ni.amountDec.toFixed(2),
+              paymentSource: ni.paymentSource,
+              companyAdvanceAmount: ni.companyAdvanceAmountStr,
+              personalMoneyAmount: ni.personalMoneyAmountStr,
               notes: ni.notes,
               status: "ACTIVE",
             },
@@ -508,6 +557,8 @@ export async function PATCH(
             select: {
               id: true,
               iouNumber: true,
+              amountRequested: true,
+              amountApproved: true,
               amountIssued: true,
               totalReturnedAmount: true,
               remainingBalance: true,
@@ -515,9 +566,17 @@ export async function PATCH(
             },
           },
           job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true } },
+          employee: { select: { id: true, name: true, email: true, employeeCode: true } },
           items: { orderBy: { rowNumber: "asc" }, include: { attachments: { where: { deletedAt: null } } } },
           attachments: { where: { deletedAt: null } },
+          employeeReimbursementPayments: {
+            orderBy: { paymentDate: "desc" },
+            include: {
+              employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+              createdBy: { select: { id: true, name: true } },
+              reversedBy: { select: { id: true, name: true } },
+            },
+          },
           auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
         },
       });

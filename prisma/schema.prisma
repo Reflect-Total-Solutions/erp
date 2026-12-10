@@ -109,6 +109,7 @@ model User {
   id           String    @id @default(cuid())
   email        String    @unique
   name         String
+  employeeCode String?   @unique @map("employee_code")
   passwordHash String    @map("password_hash")
   phone        String?   @map("phone")
   jobTitle     String?   @map("job_title")
@@ -160,6 +161,7 @@ model User {
   poApprovalHistories      PurchaseOrderApprovalHistory[] @relation("POApprovalActor")
   poAuditLogs              PurchaseOrderAuditLog[]       @relation("POAuditActor")
   updatedPOSettings        PurchaseOrderSettings[]       @relation("POSettingsUpdatedBy")
+  poComponentLocks         PoComponentLock[]             @relation("PoComponentLockLockedBy")
 
   // Supplier Payment & Notification inverse relations
   createdSupplierPayments        SupplierPayment[]         @relation("SupplierPaymentCreatedBy")
@@ -205,6 +207,9 @@ model User {
   paidIouReimbursements          IouReimbursement[]             @relation("IouReimbursementPaidBy")
   createdIouReimbursements       IouReimbursement[]             @relation("IouReimbursementCreatedBy")
   cancelledIouReimbursements     IouReimbursement[]             @relation("IouReimbursementCancelledBy")
+  employeeReimbursementPayments  EmployeeReimbursementPayment[] @relation("EmployeeReimbursementEmployee")
+  createdEmployeeReimbursements  EmployeeReimbursementPayment[] @relation("EmployeeReimbursementCreatedBy")
+  reversedEmployeeReimbursements EmployeeReimbursementPayment[] @relation("EmployeeReimbursementReversedBy")
 
   // Client PO inverse relations
   createdClientPos               ClientPo[]                     @relation("ClientPoCreatedBy")
@@ -365,6 +370,7 @@ model Job {
   supplierInvoices SupplierInvoice[]
   supplierInvoiceAttachments SupplierInvoiceAttachment[]
   purchaseOrders PurchaseOrder[]
+  poComponentLocks PoComponentLock[]
   supplierPayments SupplierPayment[]
   additionalExpenses JobAdditionalExpense[]
   ious             Iou[]
@@ -373,6 +379,7 @@ model Job {
   iouSettlementExpenses IouSettlementExpenseItem[]
   iouReturns       IouReturn[]
   iouReimbursements IouReimbursement[]
+  employeeReimbursementPayments EmployeeReimbursementPayment[]
   additionalCostApprovals AdditionalCostApproval[]
   dynamicApprovalWorkflows ApprovalWorkflow[]     @relation("ApprovalWorkflowJob")
 
@@ -420,6 +427,7 @@ model JobCostItem {
   job         Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
   category    JobCostCategory? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
   purchaseOrderItems   PurchaseOrderItem[]
+  poComponentLock      PoComponentLock?
   supplierInvoiceItems SupplierInvoiceItem[]
   iouRequestedComponents IouRequestedComponent[]
   iouSettlementExpenseItems IouSettlementExpenseItem[]
@@ -734,12 +742,12 @@ model Department {
 model PurchaseOrderSettings {
   id                      String   @id @default("default")
   companyName             String   @default("Reflect Total Solutions (Pvt) Ltd.") @map("company_name")
-  companyAddress          String   @default("13/2, Sri Dharmapala MW, Mount Lavinia, Sri Lanka.") @map("company_address")
+  companyAddress          String   @default("803, ONE GALLE FACE TOWER, COLOMBO 01") @map("company_address")
   companyRegNo            String?  @default("PV 00215364") @map("company_reg_no")
   companyEmail            String?  @map("company_email")
   companyPhone            String?  @map("company_phone")
   defaultDeliverToName    String?  @default("Reflect Total Solutions (Pvt) Ltd.") @map("default_deliver_to_name")
-  defaultDeliverToAddress String?  @default("13/2, Sri Dharmapala MW, Mount Lavinia.") @map("default_deliver_to_address")
+  defaultDeliverToAddress String?  @default("803, ONE GALLE FACE TOWER, COLOMBO 01") @map("default_deliver_to_address")
   defaultDeliverToEmail   String?  @default("") @map("default_deliver_to_email")
   poNumberPrefix          String   @default("RTS/PO") @map("po_number_prefix")
   financialYearCode       String   @default("26/27") @map("financial_year_code")
@@ -839,6 +847,7 @@ model PurchaseOrder {
   approvalHistory          PurchaseOrderApprovalHistory[]
   auditLogs                PurchaseOrderAuditLog[]
   supplierInvoices         SupplierInvoice[]
+  componentLocks           PoComponentLock[]
 
   @@index([jobId, deletedAt])
   @@index([supplierId, deletedAt])
@@ -879,6 +888,26 @@ model PurchaseOrderItem {
   @@index([purchaseOrderId, rowNumber])
   @@index([jobCostItemId])
   @@map("purchase_order_items")
+}
+
+model PoComponentLock {
+  id              String        @id @default(cuid())
+  jobId           String        @map("job_id")
+  jobCostItemId   String        @unique @map("job_cost_item_id")
+  purchaseOrderId String        @map("purchase_order_id")
+  poNumber        String        @map("po_number")
+  poStatus        String        @default("PENDING") @map("po_status")
+  lockedById      String?       @map("locked_by_id")
+  lockedAt        DateTime      @default(now()) @map("locked_at")
+
+  job             Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobCostItem     JobCostItem   @relation(fields: [jobCostItemId], references: [id], onDelete: Cascade)
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  lockedBy        User?         @relation("PoComponentLockLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
+
+  @@index([purchaseOrderId])
+  @@index([jobId])
+  @@map("po_component_locks")
 }
 
 model PurchaseOrderDepartmentAllocation {
@@ -1175,6 +1204,19 @@ enum IouReimbursementStatus {
   CANCELLED
 }
 
+enum IouExpensePaymentSource {
+  COMPANY_ADVANCE
+  EMPLOYEE_PERSONAL
+  SPLIT
+}
+
+enum EmployeeReimbursementStatus {
+  NONE
+  PENDING
+  PARTIALLY_PAID
+  PAID
+}
+
 model IouNumberSequence {
   id           String   @id @default(cuid())
   seriesKey    String   @unique @map("series_key")
@@ -1199,11 +1241,14 @@ model Iou {
   totalSettledAmount    Decimal              @default(0) @map("total_settled_amount") @db.Decimal(18, 2)
   totalReturnedAmount   Decimal              @default(0) @map("total_returned_amount") @db.Decimal(18, 2)
   totalReimbursedAmount Decimal              @default(0) @map("total_reimbursed_amount") @db.Decimal(18, 2)
+  companyAdvanceUtilized Decimal             @default(0) @map("company_advance_utilized") @db.Decimal(18, 2)
+  employeePersonalContribution Decimal       @default(0) @map("employee_personal_contribution") @db.Decimal(18, 2)
   remainingBalance      Decimal              @default(0) @map("remaining_balance") @db.Decimal(18, 2)
   reimbursementDue      Decimal              @default(0) @map("reimbursement_due") @db.Decimal(18, 2)
   status                IouStatus            @default(DRAFT)
   issueMethod           String?              @map("issue_method")
   issueReference        String?              @map("issue_reference")
+  advanceOverrideReason String?              @map("advance_override_reason")
   submittedById         String?              @map("submitted_by_id")
   submittedAt           DateTime?            @map("submitted_at")
   approvedById          String?              @map("approved_by_id")
@@ -1236,6 +1281,7 @@ model Iou {
   settlements           IouSettlement[]
   returns               IouReturn[]
   reimbursements        IouReimbursement[]
+  employeeReimbursementPayments EmployeeReimbursementPayment[]
   approvalHistory       IouApprovalHistory[]
   auditLogs             IouAuditLog[]
   requestedComponents   IouRequestedComponent[]
@@ -1323,9 +1369,15 @@ model IouSettlement {
   jobId              String                     @map("job_id")
   employeeId         String                     @map("employee_id")
   settlementDate     DateTime                   @map("settlement_date")
-  status             IouSettlementStatus        @default(DRAFT)
-  totalExpenseAmount Decimal                    @default(0) @map("total_expense_amount") @db.Decimal(18, 2)
-  notes              String?
+  status                       IouSettlementStatus         @default(DRAFT)
+  totalExpenseAmount           Decimal                     @default(0) @map("total_expense_amount") @db.Decimal(18, 2)
+  companyAdvanceUtilized       Decimal                     @default(0) @map("company_advance_utilized") @db.Decimal(18, 2)
+  employeePersonalContribution Decimal                     @default(0) @map("employee_personal_contribution") @db.Decimal(18, 2)
+  unusedCompanyAdvance         Decimal                     @default(0) @map("unused_company_advance") @db.Decimal(18, 2)
+  reimbursementPaidAmount      Decimal                     @default(0) @map("reimbursement_paid_amount") @db.Decimal(18, 2)
+  employeeReimbursementPayable Decimal                     @default(0) @map("employee_reimbursement_payable") @db.Decimal(18, 2)
+  reimbursementStatus          EmployeeReimbursementStatus @default(NONE) @map("reimbursement_status")
+  notes                        String?
   requiresReapproval Boolean                    @default(false) @map("requires_reapproval")
   reapprovalReason   String?                    @map("reapproval_reason")
   submittedById      String?                    @map("submitted_by_id")
@@ -1358,6 +1410,7 @@ model IouSettlement {
   attachments        IouSettlementAttachment[]
   auditLogs          IouSettlementAuditLog[]
   reimbursements     IouReimbursement[]
+  employeeReimbursementPayments EmployeeReimbursementPayment[]
   additionalApprovals AdditionalCostApproval[]
 
   @@index([iouId, status])
@@ -1387,6 +1440,9 @@ model IouSettlementExpenseItem {
   unit                  String?
   unitPrice             Decimal?                   @map("unit_price") @db.Decimal(18, 2)
   amount                Decimal                    @default(0) @db.Decimal(18, 2)
+  paymentSource         IouExpensePaymentSource    @default(COMPANY_ADVANCE) @map("payment_source")
+  companyAdvanceAmount  Decimal                    @default(0) @map("company_advance_amount") @db.Decimal(18, 2)
+  personalMoneyAmount   Decimal                    @default(0) @map("personal_money_amount") @db.Decimal(18, 2)
   notes                 String?
   status                IouSettlementExpenseStatus @default(ACTIVE)
   cancellationReason    String?                    @map("cancellation_reason")
@@ -1515,6 +1571,47 @@ model IouReimbursement {
   @@index([jobId])
   @@index([employeeId])
   @@map("iou_reimbursements")
+}
+
+model EmployeeReimbursementPayment {
+  id                     String        @id @default(cuid())
+  paymentNumber          String        @unique @map("payment_number")
+  settlementId           String        @map("settlement_id")
+  iouId                  String        @map("iou_id")
+  jobId                  String        @map("job_id")
+  employeeId             String        @map("employee_id")
+  paymentDate            DateTime      @map("payment_date")
+  amount                 Decimal       @db.Decimal(18, 2)
+  paymentMethod          String        @map("payment_method")
+  referenceNumber        String?       @map("reference_number")
+  notes                  String?
+  attachmentName         String?       @map("attachment_name")
+  attachmentOriginalName String?       @map("attachment_original_name")
+  attachmentBucket       String?       @default("iou-settlements") @map("attachment_bucket")
+  attachmentStoragePath  String?       @map("attachment_storage_path")
+  attachmentSize         String?       @map("attachment_size")
+  attachmentMimeType     String?       @map("attachment_mime_type")
+  status                 String        @default("ACTIVE") // "ACTIVE" | "REVERSED"
+  reversedAt             DateTime?     @map("reversed_at")
+  reversedById           String?       @map("reversed_by_id")
+  reversalReason         String?       @map("reversal_reason")
+  createdById            String?       @map("created_by_id")
+  createdAt              DateTime      @default(now()) @map("created_at")
+  updatedAt              DateTime      @updatedAt @map("updated_at")
+
+  settlement             IouSettlement @relation(fields: [settlementId], references: [id], onDelete: Restrict)
+  iou                    Iou           @relation(fields: [iouId], references: [id], onDelete: Restrict)
+  job                    Job           @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  employee               User          @relation("EmployeeReimbursementEmployee", fields: [employeeId], references: [id], onDelete: Restrict)
+  createdBy              User?         @relation("EmployeeReimbursementCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  reversedBy             User?         @relation("EmployeeReimbursementReversedBy", fields: [reversedById], references: [id], onDelete: SetNull)
+
+  @@index([settlementId, status])
+  @@index([iouId, status])
+  @@index([employeeId, status])
+  @@index([jobId])
+  @@index([paymentDate])
+  @@map("employee_reimbursement_payments")
 }
 
 model IouSettlementAuditLog {

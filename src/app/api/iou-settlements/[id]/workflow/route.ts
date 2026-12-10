@@ -13,6 +13,8 @@ import {
 import {
   canUserAccessSettlementRecord,
   checkIouExpenseDuplicateRisks,
+  dispatchEmployeeReimbursementNotificationsTx,
+  getFinanceReimbursementUserIdsTx,
   recalculateIouFinancesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
@@ -223,6 +225,18 @@ export async function POST(
           throw Object.assign(new Error(dupCheck.blockedError), { status: 409 });
         }
 
+        const pendingAddlCount = await (tx.additionalCostApproval as any).count({
+          where: { settlementId: id, status: "PENDING" },
+        });
+        if (pendingAddlCount > 0) {
+          throw Object.assign(
+            new Error(
+              `Cannot approve settlement ${settlement.settlementNumber}: ${pendingAddlCount} Additional Cost Approval overrun request(s) are still PENDING decision. Review them under Additional Approval first.`
+            ),
+            { status: 422 }
+          );
+        }
+
         nextStatus = "APPROVED";
         extraData.approvedById = session.userId;
         extraData.approvedAt = now;
@@ -397,6 +411,41 @@ export async function POST(
         await syncSettlementAdditionalApprovalsTx(tx, {
           settlementId: id,
           actorUserId: session.userId,
+        });
+      }
+
+      const refreshedAmounts = await (tx.iouSettlement as any).findUnique({
+        where: { id },
+        select: { employeePersonalContribution: true, employeeReimbursementPayable: true },
+      });
+      const personalContribNum = Number(refreshedAmounts?.employeePersonalContribution || 0);
+      const payableNum = Number(refreshedAmounts?.employeeReimbursementPayable || 0);
+
+      if (action === "SUBMIT" && personalContribNum > 0) {
+        const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
+        await dispatchEmployeeReimbursementNotificationsTx(tx, {
+          userIds: financeUserIds,
+          type: "EMPLOYEE_REIMBURSEMENT_CREATED",
+          title: `Employee Reimbursement Payable — ${settlement.settlementNumber}`,
+          message: `${settlement.employee?.name || "Employee"} submitted ${settlement.settlementNumber} with LKR ${personalContribNum.toFixed(
+            2
+          )} in employee personal expenses awaiting review.`,
+          linkUrl: `/admin/iou-settlements/${id}`,
+          dedupKeyPrefix: `ermb:created:${id}`,
+          metadata: { settlementId: id, settlementNumber: settlement.settlementNumber, amountPayable: payableNum },
+        });
+      } else if (nextStatus === "APPROVED" && payableNum > 0) {
+        const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
+        await dispatchEmployeeReimbursementNotificationsTx(tx, {
+          userIds: [...financeUserIds, settlement.employeeId],
+          type: "EMPLOYEE_REIMBURSEMENT_APPROVED",
+          title: `Reimbursement Payable Approved — ${settlement.settlementNumber}`,
+          message: `Settlement ${settlement.settlementNumber} is approved with LKR ${payableNum.toFixed(
+            2
+          )} reimbursement payable to ${settlement.employee?.name || "Employee"}.`,
+          linkUrl: `/admin/employee-reimbursements`,
+          dedupKeyPrefix: `ermb:approved:${id}:${payableNum.toFixed(2)}`,
+          metadata: { settlementId: id, settlementNumber: settlement.settlementNumber, amountPayable: payableNum },
         });
       }
 

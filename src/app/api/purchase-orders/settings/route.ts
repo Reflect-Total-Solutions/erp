@@ -4,6 +4,7 @@ import { getSession } from "@/lib/auth";
 import { checkSessionPermission } from "@/lib/permissions";
 import { logAuditEvent } from "@/lib/audit";
 import { poSettingsSchema } from "@/lib/validations/purchase-order";
+import { resolveCompanyAddress } from "@/lib/company-info";
 import { previewNextPoNumber, ensureDefaultDepartments } from "@/lib/po-number";
 
 // GET /api/purchase-orders/settings
@@ -38,12 +39,12 @@ export async function GET() {
         settings: {
           id: settings.id,
           companyName: settings.companyName,
-          companyAddress: settings.companyAddress,
+          companyAddress: resolveCompanyAddress(settings.companyAddress),
           companyRegNo: settings.companyRegNo,
           companyEmail: settings.companyEmail,
           companyPhone: settings.companyPhone,
           defaultDeliverToName: settings.defaultDeliverToName,
-          defaultDeliverToAddress: settings.defaultDeliverToAddress,
+          defaultDeliverToAddress: resolveCompanyAddress(settings.defaultDeliverToAddress),
           defaultDeliverToEmail: settings.defaultDeliverToEmail,
           poNumberPrefix: settings.poNumberPrefix,
           financialYearCode: settings.financialYearCode,

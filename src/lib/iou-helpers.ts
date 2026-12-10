@@ -4,6 +4,7 @@ import { getPrisma } from "@/lib/prisma";
 import { Decimal, roundFinancial, toDecimal } from "@/lib/financial";
 import {
   computeIouFinancialSummary,
+  computeSettlementReimbursementSummary,
   IouFinancialSummary,
 } from "@/lib/iou-calculations";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
@@ -24,7 +25,12 @@ type SessionLike = { userId?: string; roles?: string[]; email?: string } | null 
 async function generateNextSequenceNumberTx(
   tx: Prisma.TransactionClient | any,
   prefix: string,
-  modelName: "iou" | "iouSettlement" | "iouReturn" | "iouReimbursement",
+  modelName:
+    | "iou"
+    | "iouSettlement"
+    | "iouReturn"
+    | "iouReimbursement"
+    | "employeeReimbursementPayment",
   fieldName: string
 ): Promise<string> {
   const year = new Date().getUTCFullYear();
@@ -76,10 +82,102 @@ export async function generateNextReimbursementNumberTx(tx: Prisma.TransactionCl
   return generateNextSequenceNumberTx(tx, "RMB", "iouReimbursement", "reimbursementNumber");
 }
 
+export async function generateNextEmployeeReimbursementPaymentNumberTx(
+  tx: Prisma.TransactionClient | any
+) {
+  return generateNextSequenceNumberTx(tx, "ERMB", "employeeReimbursementPayment", "paymentNumber");
+}
+
+export function resolveEmployeeCode(employee?: { id?: string | null; employeeCode?: string | null } | null): string {
+  if (employee?.employeeCode && employee.employeeCode.trim()) {
+    return employee.employeeCode.trim();
+  }
+  if (employee?.id) {
+    return `EMP-${employee.id.slice(-6).toUpperCase()}`;
+  }
+  return "—";
+}
+
+/**
+ * Finds active Admin/Finance users allowed to record employee reimbursement payments.
+ */
+export async function getFinanceReimbursementUserIdsTx(
+  tx: Prisma.TransactionClient | any
+): Promise<string[]> {
+  try {
+    const users = await tx.user.findMany({
+      where: {
+        deletedAt: null,
+        isActive: true,
+        roles: {
+          some: {
+            role: {
+              name: { in: ["admin", "Admin", "supervisor", "Supervisor"] },
+            },
+          },
+        },
+      },
+      select: { id: true },
+    });
+    return Array.from(new Set(users.map((u: any) => String(u.id)).filter(Boolean)));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Dispatches idempotent deduplicated ERP notifications for Employee Reimbursement events.
+ */
+export async function dispatchEmployeeReimbursementNotificationsTx(
+  tx: Prisma.TransactionClient | any,
+  params: {
+    userIds: string[];
+    type:
+      | "EMPLOYEE_REIMBURSEMENT_CREATED"
+      | "EMPLOYEE_REIMBURSEMENT_APPROVED"
+      | "EMPLOYEE_REIMBURSEMENT_PARTIAL_PAYMENT"
+      | "EMPLOYEE_REIMBURSEMENT_FULL_PAYMENT"
+      | "EMPLOYEE_REIMBURSEMENT_PAYMENT_REVERSED"
+      | "EMPLOYEE_REIMBURSEMENT_OUTSTANDING";
+    title: string;
+    message: string;
+    linkUrl: string;
+    dedupKeyPrefix: string;
+    metadata?: Record<string, any>;
+  }
+): Promise<void> {
+  if (!tx?.notification || !params.userIds.length) return;
+  const uniqueIds = Array.from(new Set(params.userIds.filter(Boolean)));
+  for (const uid of uniqueIds) {
+    const dedupKey = `${params.dedupKeyPrefix}:${uid}`;
+    try {
+      await tx.notification.upsert({
+        where: { dedupKey },
+        update: {},
+        create: {
+          userId: uid,
+          category: "IOU_REIMBURSEMENT",
+          type: params.type,
+          title: params.title,
+          message: params.message,
+          linkUrl: params.linkUrl,
+          dedupKey,
+          metadata: params.metadata ?? undefined,
+          isRead: false,
+        },
+      });
+    } catch (err) {
+      console.warn("Reimbursement notification upsert warning:", err);
+    }
+  }
+}
+
 /**
  * Acquires a PostgreSQL row-level lock on the IOU inside an active transaction,
- * recalculates authoritative IOU totals from approved settlements, recorded returns,
- * and paid reimbursements, updates IOU status & settledAt, and recalculates Job P&L.
+ * recalculates authoritative IOU totals AND settlement-level personal contribution /
+ * reimbursement payables from approved settlements, recorded returns, paid
+ * reimbursements, and active employee reimbursement payments, updates IOU status,
+ * and recalculates Job P&L.
  */
 export async function recalculateIouFinancesTx(
   iouId: string,
@@ -96,6 +194,16 @@ export async function recalculateIouFinancesTx(
         include: {
           items: {
             where: { status: "ACTIVE" },
+            select: {
+              id: true,
+              status: true,
+              amount: true,
+              paymentSource: true,
+              companyAdvanceAmount: true,
+              personalMoneyAmount: true,
+            },
+          },
+          employeeReimbursementPayments: {
             select: { id: true, status: true, amount: true },
           },
         },
@@ -108,6 +216,10 @@ export async function recalculateIouFinancesTx(
         where: { status: "PAID" },
         select: { id: true, status: true, amount: true },
       },
+      employeeReimbursementPayments: {
+        where: { status: "ACTIVE" },
+        select: { id: true, status: true, amount: true },
+      },
     },
   });
 
@@ -115,11 +227,33 @@ export async function recalculateIouFinancesTx(
     throw new Error(`IOU "${iouId}" not found.`);
   }
 
+  // Synchronize settlement-level personal money & reimbursement status fields inside tx
+  for (const s of iou.settlements || []) {
+    const sSummary = computeSettlementReimbursementSummary({
+      iouAmountIssued: iou.amountIssued,
+      items: s.items || [],
+      employeeReimbursementPayments: s.employeeReimbursementPayments || [],
+    });
+    await (tx.iouSettlement as any).update({
+      where: { id: s.id },
+      data: {
+        totalExpenseAmount: sSummary.totalExpenseAmount.toFixed(2),
+        companyAdvanceUtilized: sSummary.companyAdvanceUtilized.toFixed(2),
+        employeePersonalContribution: sSummary.employeePersonalContribution.toFixed(2),
+        unusedCompanyAdvance: sSummary.unusedCompanyAdvance.toFixed(2),
+        reimbursementPaidAmount: sSummary.reimbursementPaidAmount.toFixed(2),
+        employeeReimbursementPayable: sSummary.employeeReimbursementPayable.toFixed(2),
+        reimbursementStatus: sSummary.reimbursementStatus,
+      },
+    });
+  }
+
   const summary = computeIouFinancialSummary({
     amountIssued: iou.amountIssued,
     settlements: iou.settlements || [],
     returns: iou.returns || [],
     reimbursements: iou.reimbursements || [],
+    employeeReimbursementPayments: iou.employeeReimbursementPayments || [],
   });
 
   const nonIssuedStatuses = ["DRAFT", "SUBMITTED", "APPROVED", "REJECTED", "CANCELLED"];
@@ -139,6 +273,8 @@ export async function recalculateIouFinancesTx(
     where: { id: iouId },
     data: {
       totalSettledAmount: summary.totalSettledAmount.toFixed(2),
+      companyAdvanceUtilized: summary.companyAdvanceUtilized.toFixed(2),
+      employeePersonalContribution: summary.employeePersonalContribution.toFixed(2),
       totalReturnedAmount: summary.totalReturnedAmount.toFixed(2),
       totalReimbursedAmount: summary.totalReimbursedAmount.toFixed(2),
       remainingBalance: summary.remainingBalance.toFixed(2),
@@ -872,6 +1008,9 @@ export function serializeIouSettlement(s: any) {
     unit: it.unit || null,
     unitPrice: it.unitPrice != null ? Number(it.unitPrice) : null,
     amount: Number(it.amount || 0),
+    paymentSource: it.paymentSource || "COMPANY_ADVANCE",
+    companyAdvanceAmount: Number(it.companyAdvanceAmount ?? it.amount ?? 0),
+    personalMoneyAmount: Number(it.personalMoneyAmount ?? 0),
     notes: it.notes || null,
     status: it.status,
     cancellationReason: it.cancellationReason || null,
@@ -923,11 +1062,53 @@ export function serializeIouSettlement(s: any) {
       createdAt: a.createdAt ? new Date(a.createdAt).toISOString() : "",
     }));
 
+  const empPayments = (s.employeeReimbursementPayments || []).map((p: any) => ({
+    id: p.id,
+    paymentNumber: p.paymentNumber,
+    settlementId: p.settlementId,
+    settlementNumber: s.settlementNumber,
+    iouId: p.iouId,
+    iouNumber: s.iou?.iouNumber || null,
+    jobId: p.jobId,
+    jobCode: s.job?.jobCode || null,
+    jobName: s.job?.name || null,
+    employeeId: p.employeeId,
+    employeeCode: resolveEmployeeCode(p.employee || s.employee),
+    employeeName: p.employee?.name || s.employee?.name || null,
+    employeeEmail: p.employee?.email || s.employee?.email || null,
+    paymentDate: toDateKey(p.paymentDate) || "",
+    amount: Number(p.amount || 0),
+    paymentMethod: p.paymentMethod,
+    referenceNumber: p.referenceNumber || null,
+    notes: p.notes || null,
+    hasAttachment: Boolean(p.attachmentStoragePath),
+    attachmentName: p.attachmentOriginalName || p.attachmentName || null,
+    attachmentUrl: p.attachmentStoragePath
+      ? `/api/employee-reimbursements/payments/${p.id}/receipt`
+      : null,
+    attachmentSize: p.attachmentSize || null,
+    attachmentMimeType: p.attachmentMimeType || null,
+    status: p.status,
+    reversedAt: p.reversedAt ? new Date(p.reversedAt).toISOString() : null,
+    reversedByName: p.reversedBy?.name || null,
+    reversalReason: p.reversalReason || null,
+    createdByName: p.createdBy?.name || null,
+    createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : "",
+  }));
+
+  const sSummary = computeSettlementReimbursementSummary({
+    iouAmountIssued: s.iou?.amountIssued ?? 0,
+    items: s.items || [],
+    employeeReimbursementPayments: s.employeeReimbursementPayments || [],
+  });
+
   return {
     id: s.id,
     settlementNumber: s.settlementNumber,
     iouId: s.iouId,
     iouNumber: s.iou?.iouNumber || "",
+    iouRequestedAmount: s.iou ? Number(s.iou.amountRequested || 0) : 0,
+    iouApprovedAmount: s.iou ? Number(s.iou.amountApproved || 0) : 0,
     iouAmountIssued: s.iou ? Number(s.iou.amountIssued || 0) : 0,
     iouRemainingBalance: s.iou ? Number(s.iou.remainingBalance || 0) : 0,
     amountReturnedOnIou: s.iou ? Number(s.iou.totalReturnedAmount || 0) : 0,
@@ -937,11 +1118,33 @@ export function serializeIouSettlement(s: any) {
     jobName: s.job?.name || "",
     clientName: s.job?.clientName || null,
     employeeId: s.employeeId,
+    employeeCode: resolveEmployeeCode(s.employee),
     employeeName: s.employee?.name || "Employee",
     employeeEmail: s.employee?.email || null,
     settlementDate: toDateKey(s.settlementDate) || "",
     status: s.status,
-    totalExpenseAmount: Number(s.totalExpenseAmount || 0),
+    totalExpenseAmount: s.items ? sSummary.totalExpenseAmount : Number(s.totalExpenseAmount || 0),
+    companyAdvanceUtilized: s.items
+      ? sSummary.companyAdvanceUtilized
+      : Number(s.companyAdvanceUtilized || 0),
+    employeePersonalContribution: s.items
+      ? sSummary.employeePersonalContribution
+      : Number(s.employeePersonalContribution || 0),
+    unusedCompanyAdvance: s.items
+      ? sSummary.unusedCompanyAdvance
+      : Number(s.unusedCompanyAdvance || 0),
+    reimbursementPaidAmount: s.employeeReimbursementPayments
+      ? sSummary.reimbursementPaidAmount
+      : Number(s.reimbursementPaidAmount || 0),
+    employeeReimbursementPayable:
+      s.items && s.employeeReimbursementPayments
+        ? sSummary.employeeReimbursementPayable
+        : Number(s.employeeReimbursementPayable || 0),
+    reimbursementStatus:
+      s.items && s.employeeReimbursementPayments
+        ? sSummary.reimbursementStatus
+        : s.reimbursementStatus || "NONE",
+    employeeReimbursementPayments: empPayments,
     notes: s.notes || null,
     requiresReapproval: Boolean(s.requiresReapproval),
     reapprovalReason: s.reapprovalReason || null,
@@ -1005,6 +1208,7 @@ export function serializeIou(iou: any) {
     settlements: iou.settlements || [],
     returns: iou.returns || [],
     reimbursements: iou.reimbursements || [],
+    employeeReimbursementPayments: iou.employeeReimbursementPayments || [],
   });
 
   return {
@@ -1018,6 +1222,7 @@ export function serializeIou(iou: any) {
     requestedById: iou.requestedById,
     requestedByName: iou.requestedBy?.name || "Employee",
     requestedByEmail: iou.requestedBy?.email || null,
+    requestedByEmployeeCode: resolveEmployeeCode(iou.requestedBy),
     iouDate: toDateKey(iou.iouDate) || "",
     purpose: iou.purpose,
     notes: iou.notes || null,
@@ -1025,12 +1230,21 @@ export function serializeIou(iou: any) {
     amountRequested: Number(iou.amountRequested || 0),
     amountApproved: Number(iou.amountApproved || 0),
     amountIssued: Number(iou.amountIssued || 0),
+    advanceOverrideReason: iou.advanceOverrideReason || null,
     totalSettledAmount:
       iou.settlements ? summary.totalSettledAmount : Number(iou.totalSettledAmount || 0),
+    companyAdvanceUtilized:
+      iou.settlements ? summary.companyAdvanceUtilized : Number(iou.companyAdvanceUtilized || 0),
+    employeePersonalContribution:
+      iou.settlements
+        ? summary.employeePersonalContribution
+        : Number(iou.employeePersonalContribution || 0),
     totalReturnedAmount:
       iou.returns ? summary.totalReturnedAmount : Number(iou.totalReturnedAmount || 0),
     totalReimbursedAmount:
-      iou.reimbursements ? summary.totalReimbursedAmount : Number(iou.totalReimbursedAmount || 0),
+      iou.reimbursements || iou.employeeReimbursementPayments
+        ? summary.totalReimbursedAmount
+        : Number(iou.totalReimbursedAmount || 0),
     remainingBalance:
       iou.settlements ? summary.remainingBalance : Number(iou.remainingBalance || 0),
     reimbursementDue:

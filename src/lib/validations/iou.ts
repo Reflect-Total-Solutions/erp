@@ -53,6 +53,7 @@ export const iouWorkflowSchema = z.object({
   issueMethod: z.string().trim().max(100).optional().nullable(),
   issueReference: z.string().trim().max(200).optional().nullable(),
   issueDate: z.string().optional().nullable(),
+  advanceOverrideReason: z.string().trim().max(1000).optional().nullable(),
   reason: z.string().trim().max(1000).optional().nullable(),
   notes: z.string().trim().max(2000).optional().nullable(),
 });
@@ -106,6 +107,22 @@ export const iouSettlementLineInputSchema = z.object({
   unit: z.string().trim().max(50).optional().nullable(),
   unitPrice: z.coerce.number().nonnegative().max(100000000).optional().nullable(),
   amount: z.coerce.number().positive("Actual amount spent must be greater than 0.").max(100000000),
+  paymentSource: z
+    .enum(["COMPANY_ADVANCE", "EMPLOYEE_PERSONAL", "SPLIT"])
+    .optional()
+    .default("COMPANY_ADVANCE"),
+  companyAdvanceAmount: z.coerce
+    .number()
+    .nonnegative("Company advance portion cannot be negative.")
+    .max(100000000)
+    .optional()
+    .nullable(),
+  personalMoneyAmount: z.coerce
+    .number()
+    .nonnegative("Employee personal contribution cannot be negative.")
+    .max(100000000)
+    .optional()
+    .nullable(),
   notes: z.string().trim().max(2000).optional().nullable(),
 });
 
@@ -131,4 +148,24 @@ export const iouSettlementWorkflowSchema = z.object({
   action: z.enum(["SUBMIT", "APPROVE", "REJECT", "CANCEL", "RETURN_TO_DRAFT"]),
   reason: z.string().trim().max(1000).optional().nullable(),
   notes: z.string().trim().max(2000).optional().nullable(),
+});
+
+export const employeeReimbursementPaymentCreateSchema = z.object({
+  settlementId: z.string().min(1, "Settlement ID is required."),
+  paymentDate: z.string().min(1, "Payment date is required."),
+  amount: z.coerce
+    .number()
+    .positive("Payment amount must be greater than 0.")
+    .max(100000000, "Payment amount exceeds permitted limit."),
+  paymentMethod: z.string().trim().min(2, "Payment method is required.").max(100),
+  referenceNumber: z.string().trim().max(200).optional().nullable(),
+  notes: z.string().trim().max(2000).optional().nullable(),
+});
+
+export const employeeReimbursementPaymentReverseSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, "A mandatory reversal reason (min 3 characters) is required.")
+    .max(1000),
 });

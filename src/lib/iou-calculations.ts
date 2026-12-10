@@ -65,9 +65,223 @@ export function isIouEligibleForSettlement(
   return roundFinancial(amountIssued, 2).gt(0);
 }
 
+export type IouExpensePaymentSource =
+  | "COMPANY_ADVANCE"
+  | "EMPLOYEE_PERSONAL"
+  | "SPLIT";
+
+export type EmployeeReimbursementStatus =
+  | "NONE"
+  | "PENDING"
+  | "PARTIALLY_PAID"
+  | "PAID";
+
+export interface NormalizedPaymentSourceAllocation {
+  valid: boolean;
+  paymentSource: IouExpensePaymentSource;
+  companyAdvanceAmount: Decimal;
+  personalMoneyAmount: Decimal;
+  error?: string;
+}
+
+/**
+ * Validates and normalizes an expense line's payment source allocation between
+ * Company Advance and Employee Personal Money using 2-decimal ROUND_HALF_UP precision.
+ */
+export function normalizeExpensePaymentSourceAllocation({
+  amount,
+  paymentSource,
+  companyAdvanceAmount,
+  personalMoneyAmount,
+}: {
+  amount: unknown;
+  paymentSource?: string | null;
+  companyAdvanceAmount?: unknown;
+  personalMoneyAmount?: unknown;
+}): NormalizedPaymentSourceAllocation {
+  const totalDec = roundFinancial(amount, 2);
+  if (totalDec.lte(0)) {
+    return {
+      valid: false,
+      paymentSource: "COMPANY_ADVANCE",
+      companyAdvanceAmount: new Decimal(0),
+      personalMoneyAmount: new Decimal(0),
+      error: "Expense line amount must be greater than 0.00.",
+    };
+  }
+
+  const rawSource = String(paymentSource || "COMPANY_ADVANCE")
+    .trim()
+    .toUpperCase();
+
+  if (rawSource === "COMPANY_ADVANCE") {
+    return {
+      valid: true,
+      paymentSource: "COMPANY_ADVANCE",
+      companyAdvanceAmount: totalDec,
+      personalMoneyAmount: new Decimal(0),
+    };
+  }
+
+  if (rawSource === "EMPLOYEE_PERSONAL") {
+    return {
+      valid: true,
+      paymentSource: "EMPLOYEE_PERSONAL",
+      companyAdvanceAmount: new Decimal(0),
+      personalMoneyAmount: totalDec,
+    };
+  }
+
+  if (rawSource === "SPLIT") {
+    const advDec = roundFinancial(companyAdvanceAmount ?? 0, 2);
+    const persDec = roundFinancial(personalMoneyAmount ?? 0, 2);
+
+    if (advDec.lt(0) || persDec.lt(0)) {
+      return {
+        valid: false,
+        paymentSource: "SPLIT",
+        companyAdvanceAmount: new Decimal(0),
+        personalMoneyAmount: new Decimal(0),
+        error: "Split payment source amounts cannot be negative.",
+      };
+    }
+
+    const sumDec = roundFinancial(advDec.plus(persDec), 2);
+    if (!sumDec.eq(totalDec)) {
+      return {
+        valid: false,
+        paymentSource: "SPLIT",
+        companyAdvanceAmount: advDec,
+        personalMoneyAmount: persDec,
+        error: `Split allocations (Company Advance LKR ${advDec.toFixed(
+          2
+        )} + Personal Money LKR ${persDec.toFixed(
+          2
+        )} = LKR ${sumDec.toFixed(2)}) must equal the actual expense amount (LKR ${totalDec.toFixed(
+          2
+        )}).`,
+      };
+    }
+
+    return {
+      valid: true,
+      paymentSource: "SPLIT",
+      companyAdvanceAmount: advDec,
+      personalMoneyAmount: persDec,
+    };
+  }
+
+  return {
+    valid: false,
+    paymentSource: "COMPANY_ADVANCE",
+    companyAdvanceAmount: new Decimal(0),
+    personalMoneyAmount: new Decimal(0),
+    error: `Unsupported payment source "${paymentSource}".`,
+  };
+}
+
+export interface SettlementReimbursementSummary {
+  totalExpenseAmount: number;
+  companyAdvanceUtilized: number;
+  employeePersonalContribution: number;
+  unusedCompanyAdvance: number;
+  reimbursementPaidAmount: number;
+  employeeReimbursementPayable: number;
+  reimbursementStatus: EmployeeReimbursementStatus;
+}
+
+/**
+ * Authoritative settlement-level calculation for Company Advance Utilized,
+ * Employee Personal Contribution, Unused Company Advance (never auto-converted
+ * to personal contribution if negative), and Employee Reimbursement Payable.
+ */
+export function computeSettlementReimbursementSummary({
+  iouAmountIssued,
+  items = [],
+  employeeReimbursementPayments = [],
+}: {
+  iouAmountIssued: unknown;
+  items?: Array<{
+    status?: string | null;
+    amount?: unknown;
+    paymentSource?: string | null;
+    companyAdvanceAmount?: unknown;
+    personalMoneyAmount?: unknown;
+  }>;
+  employeeReimbursementPayments?: Array<{
+    status?: string | null;
+    amount?: unknown;
+  }>;
+}): SettlementReimbursementSummary {
+  const issuedDec = roundFinancial(iouAmountIssued, 2);
+  let totalDec = new Decimal(0);
+  let advDec = new Decimal(0);
+  let persDec = new Decimal(0);
+
+  for (const it of items) {
+    if (!it || String(it.status || "ACTIVE").toUpperCase() !== "ACTIVE") continue;
+    const amt = roundFinancial(it.amount, 2);
+    totalDec = totalDec.plus(amt);
+
+    const hasExplicitSplit =
+      it.companyAdvanceAmount !== undefined &&
+      it.personalMoneyAmount !== undefined &&
+      (Number(it.companyAdvanceAmount) > 0 || Number(it.personalMoneyAmount) > 0);
+
+    if (hasExplicitSplit) {
+      advDec = advDec.plus(roundFinancial(it.companyAdvanceAmount, 2));
+      persDec = persDec.plus(roundFinancial(it.personalMoneyAmount, 2));
+    } else if (String(it.paymentSource || "").toUpperCase() === "EMPLOYEE_PERSONAL") {
+      persDec = persDec.plus(amt);
+    } else {
+      advDec = advDec.plus(amt);
+    }
+  }
+
+  totalDec = roundFinancial(totalDec, 2);
+  advDec = roundFinancial(advDec, 2);
+  persDec = roundFinancial(persDec, 2);
+
+  // Positive remaining unused advance; never convert a negative difference into personal contribution automatically.
+  const unusedDec = Decimal.max(0, roundFinancial(issuedDec.minus(advDec), 2));
+
+  let paidDec = new Decimal(0);
+  for (const pay of employeeReimbursementPayments) {
+    if (!pay || String(pay.status || "").toUpperCase() !== "ACTIVE") continue;
+    paidDec = paidDec.plus(roundFinancial(pay.amount, 2));
+  }
+  paidDec = roundFinancial(paidDec, 2);
+
+  const payableDec = Decimal.max(0, roundFinancial(persDec.minus(paidDec), 2));
+
+  let reimbursementStatus: EmployeeReimbursementStatus = "NONE";
+  if (persDec.gt(0)) {
+    if (payableDec.lte(0)) {
+      reimbursementStatus = "PAID";
+    } else if (paidDec.gt(0)) {
+      reimbursementStatus = "PARTIALLY_PAID";
+    } else {
+      reimbursementStatus = "PENDING";
+    }
+  }
+
+  return {
+    totalExpenseAmount: totalDec.toNumber(),
+    companyAdvanceUtilized: advDec.toNumber(),
+    employeePersonalContribution: persDec.toNumber(),
+    unusedCompanyAdvance: unusedDec.toNumber(),
+    reimbursementPaidAmount: paidDec.toNumber(),
+    employeeReimbursementPayable: payableDec.toNumber(),
+    reimbursementStatus,
+  };
+}
+
 export interface IouFinancialSummary {
   amountIssued: number;
   totalSettledAmount: number;
+  companyAdvanceUtilized: number;
+  employeePersonalContribution: number;
+  unusedCompanyAdvance: number;
   pendingSettlementAmount: number;
   totalReturnedAmount: number;
   totalReimbursedAmount: number;
@@ -88,9 +302,10 @@ export interface IouFinancialSummary {
  * Rules:
  * 1. Only APPROVED non-deleted settlements with ACTIVE items contribute to `totalSettledAmount`.
  * 2. Draft, Submitted, Rejected, or Cancelled settlements NEVER count as settled expenses.
- * 3. `remainingBalance = max(0, amountIssued - totalSettledAmount - totalReturnedAmount)`.
- * 4. `excessExpenseTotal = max(0, totalSettledAmount + totalReturnedAmount - amountIssued)`.
- * 5. `reimbursementDue = max(0, excessExpenseTotal - totalReimbursedAmount)`.
+ * 3. Supports explicit payment-source allocations (`companyAdvanceAmount` vs `personalMoneyAmount`),
+ *    while staying backwards-compatible with legacy unallocated settlement lines.
+ * 4. `remainingBalance = max(0, amountIssued - companyAdvanceUsedAgainstAdvance - totalReturnedAmount)`.
+ * 5. `reimbursementDue = max(0, totalEmployeePersonalContributionOrLegacyExcess - totalReimbursedAmount)`.
  * 6. An IOU CANNOT transition to SETTLED while it has an unresolved balance, pending reimbursement,
  *    or any DRAFT/SUBMITTED settlement.
  */
@@ -99,20 +314,31 @@ export function computeIouFinancialSummary({
   settlements = [],
   returns = [],
   reimbursements = [],
+  employeeReimbursementPayments = [],
 }: {
   amountIssued: unknown;
   settlements?: Array<{
     status?: string | null;
     deletedAt?: Date | string | null;
     totalExpenseAmount?: unknown;
-    items?: Array<{ status?: string | null; amount?: unknown }>;
+    items?: Array<{
+      status?: string | null;
+      amount?: unknown;
+      paymentSource?: string | null;
+      companyAdvanceAmount?: unknown;
+      personalMoneyAmount?: unknown;
+    }>;
   }>;
   returns?: Array<{ status?: string | null; amount?: unknown }>;
   reimbursements?: Array<{ status?: string | null; amount?: unknown }>;
+  employeeReimbursementPayments?: Array<{ status?: string | null; amount?: unknown }>;
 }): IouFinancialSummary {
   const issuedDec = roundFinancial(amountIssued, 2);
 
   let settledDec = new Decimal(0);
+  let explicitAdvDec = new Decimal(0);
+  let explicitPersDec = new Decimal(0);
+  let legacyUnsplitDec = new Decimal(0);
   let pendingDec = new Decimal(0);
   let hasUnresolvedSettlement = false;
 
@@ -120,15 +346,52 @@ export function computeIouFinancialSummary({
     if (!s || s.deletedAt) continue;
     const status = String(s.status || "").toUpperCase();
 
-    const lineSum = Array.isArray(s.items)
-      ? s.items
-          .filter((it) => it && String(it.status || "ACTIVE").toUpperCase() === "ACTIVE")
-          .reduce((acc, it) => acc.plus(toDecimal(it.amount)), new Decimal(0))
-      : toDecimal(s.totalExpenseAmount);
+    let lineSum = new Decimal(0);
+    let lineExplicitAdv = new Decimal(0);
+    let lineExplicitPers = new Decimal(0);
+    let lineLegacyUnsplit = new Decimal(0);
+
+    if (Array.isArray(s.items)) {
+      for (const it of s.items) {
+        if (!it || String(it.status || "ACTIVE").toUpperCase() !== "ACTIVE") continue;
+        const amt = toDecimal(it.amount);
+        lineSum = lineSum.plus(amt);
+
+        const hasExplicitAllocation =
+          it.paymentSource !== undefined ||
+          (it.companyAdvanceAmount !== undefined && Number(it.companyAdvanceAmount) > 0) ||
+          (it.personalMoneyAmount !== undefined && Number(it.personalMoneyAmount) > 0);
+
+        if (hasExplicitAllocation) {
+          const hasNumbers =
+            it.companyAdvanceAmount !== undefined &&
+            it.personalMoneyAmount !== undefined &&
+            (Number(it.companyAdvanceAmount) > 0 || Number(it.personalMoneyAmount) > 0);
+          if (hasNumbers) {
+            lineExplicitAdv = lineExplicitAdv.plus(toDecimal(it.companyAdvanceAmount));
+            lineExplicitPers = lineExplicitPers.plus(toDecimal(it.personalMoneyAmount));
+          } else if (String(it.paymentSource || "").toUpperCase() === "EMPLOYEE_PERSONAL") {
+            lineExplicitPers = lineExplicitPers.plus(amt);
+          } else {
+            lineExplicitAdv = lineExplicitAdv.plus(amt);
+          }
+        } else {
+          lineLegacyUnsplit = lineLegacyUnsplit.plus(amt);
+        }
+      }
+    } else {
+      const fallbackAmt = toDecimal(s.totalExpenseAmount);
+      lineSum = fallbackAmt;
+      lineLegacyUnsplit = fallbackAmt;
+    }
+
     const roundedLineSum = roundFinancial(lineSum, 2);
 
     if (status === "APPROVED") {
       settledDec = settledDec.plus(roundedLineSum);
+      explicitAdvDec = explicitAdvDec.plus(roundFinancial(lineExplicitAdv, 2));
+      explicitPersDec = explicitPersDec.plus(roundFinancial(lineExplicitPers, 2));
+      legacyUnsplitDec = legacyUnsplitDec.plus(roundFinancial(lineLegacyUnsplit, 2));
     } else if (status === "SUBMITTED") {
       pendingDec = pendingDec.plus(roundedLineSum);
       hasUnresolvedSettlement = true;
@@ -138,6 +401,9 @@ export function computeIouFinancialSummary({
   }
 
   settledDec = roundFinancial(settledDec, 2);
+  explicitAdvDec = roundFinancial(explicitAdvDec, 2);
+  explicitPersDec = roundFinancial(explicitPersDec, 2);
+  legacyUnsplitDec = roundFinancial(legacyUnsplitDec, 2);
   pendingDec = roundFinancial(pendingDec, 2);
 
   let returnedDec = new Decimal(0);
@@ -156,29 +422,49 @@ export function computeIouFinancialSummary({
       reimbursedDec = reimbursedDec.plus(toDecimal(rmb.amount));
     }
   }
+  for (const empPay of employeeReimbursementPayments) {
+    if (!empPay) continue;
+    if (String(empPay.status || "").toUpperCase() === "ACTIVE") {
+      reimbursedDec = reimbursedDec.plus(toDecimal(empPay.amount));
+    }
+  }
   reimbursedDec = roundFinancial(reimbursedDec, 2);
 
-  const rawNet = roundFinancial(issuedDec.minus(settledDec).minus(returnedDec), 2);
-  const remainingDec = rawNet.gt(0) ? rawNet : new Decimal(0);
+  // Advance utilized vs excess:
+  // If settlements used explicit payment sources AND stayed within advance, excess is explicitPersDec + any excess from legacy lines.
+  const totalAdvanceConsumedDec = roundFinancial(explicitAdvDec.plus(legacyUnsplitDec), 2);
+  const remainingAfterAdvDec = roundFinancial(
+    issuedDec.minus(totalAdvanceConsumedDec).minus(returnedDec),
+    2
+  );
+  const remainingDec = remainingAfterAdvDec.gt(0) ? remainingAfterAdvDec : new Decimal(0);
+  const unusedCompanyAdvanceDec = Decimal.max(
+    0,
+    roundFinancial(issuedDec.minus(totalAdvanceConsumedDec), 2)
+  );
 
-  const rawExcess = roundFinancial(settledDec.plus(returnedDec).minus(issuedDec), 2);
-  const excessDec = rawExcess.gt(0) ? rawExcess : new Decimal(0);
+  // Legacy excess applies only if legacy (unallocated) expenses + returns exceed issued advance (after accounting for explicitAdvDec)
+  const remainingAdvanceForLegacy = Decimal.max(0, roundFinancial(issuedDec.minus(explicitAdvDec), 2));
+  const legacyExcessDec = Decimal.max(
+    0,
+    roundFinancial(legacyUnsplitDec.plus(returnedDec).minus(remainingAdvanceForLegacy), 2)
+  );
+  const personalTotalDec = roundFinancial(explicitPersDec.plus(legacyExcessDec), 2);
   const reimbursementDueDec = Decimal.max(
     new Decimal(0),
-    roundFinancial(excessDec.minus(reimbursedDec), 2)
+    roundFinancial(personalTotalDec.minus(reimbursedDec), 2)
   );
 
   let derivedStatus: IouFinancialSummary["derivedStatus"] = "ISSUED";
   if (reimbursementDueDec.gt(0)) {
     derivedStatus = "AWAITING_REIMBURSEMENT";
   } else if (remainingDec.gt(0)) {
-    if (settledDec.gt(0) || returnedDec.gt(0)) {
+    if (settledDec.gt(0) || returnedDec.gt(0) || explicitPersDec.gt(0)) {
       derivedStatus = "PARTIALLY_SETTLED";
     } else {
       derivedStatus = "ISSUED";
     }
   } else {
-    // remainingDec === 0 and reimbursementDueDec === 0
     if (hasUnresolvedSettlement) {
       derivedStatus = "PARTIALLY_SETTLED";
     } else if (issuedDec.gt(0)) {
@@ -189,11 +475,14 @@ export function computeIouFinancialSummary({
   return {
     amountIssued: issuedDec.toNumber(),
     totalSettledAmount: settledDec.toNumber(),
+    companyAdvanceUtilized: totalAdvanceConsumedDec.toNumber(),
+    employeePersonalContribution: personalTotalDec.toNumber(),
+    unusedCompanyAdvance: unusedCompanyAdvanceDec.toNumber(),
     pendingSettlementAmount: pendingDec.toNumber(),
     totalReturnedAmount: returnedDec.toNumber(),
     totalReimbursedAmount: reimbursedDec.toNumber(),
     remainingBalance: remainingDec.toNumber(),
-    excessExpenseTotal: excessDec.toNumber(),
+    excessExpenseTotal: personalTotalDec.toNumber(),
     reimbursementDue: reimbursementDueDec.toNumber(),
     hasUnresolvedSettlement,
     derivedStatus,

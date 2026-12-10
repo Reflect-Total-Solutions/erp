@@ -56,15 +56,33 @@ export async function GET(req: NextRequest) {
       orderBy: [{ iouDate: "desc" }, { createdAt: "desc" }],
       include: {
         job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
-        requestedBy: { select: { id: true, name: true, email: true } },
+        requestedBy: { select: { id: true, name: true, email: true, employeeCode: true } },
         settlements: {
           where: { deletedAt: null },
           include: {
-            items: { where: { status: "ACTIVE" }, select: { id: true, status: true, amount: true } },
+            items: {
+              where: { status: "ACTIVE" },
+              select: {
+                id: true,
+                status: true,
+                amount: true,
+                paymentSource: true,
+                companyAdvanceAmount: true,
+                personalMoneyAmount: true,
+              },
+            },
+            employeeReimbursementPayments: {
+              where: { status: "ACTIVE" },
+              select: { id: true, status: true, amount: true },
+            },
           },
         },
         returns: { where: { status: "RECORDED" }, select: { id: true, status: true, amount: true } },
         reimbursements: { where: { status: "PAID" }, select: { id: true, status: true, amount: true } },
+        employeeReimbursementPayments: {
+          where: { status: "ACTIVE" },
+          select: { id: true, status: true, amount: true },
+        },
       },
     });
 

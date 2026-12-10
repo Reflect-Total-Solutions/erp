@@ -5,6 +5,7 @@ import { Modal } from "@/components/admin/ui/modal";
 import { StatusBadge } from "@/components/admin/ui/badge";
 import { CustomerInvoice } from "@/types/admin";
 import { formatCurrency } from "@/lib/financial";
+import { getCompanyBranding } from "@/lib/company-info";
 import {
   FileText,
   Building,
@@ -216,12 +217,14 @@ export function ViewInvoiceModal({
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 pb-5 border-b border-slate-200">
               <div>
                 <h2 className="text-base font-extrabold text-slate-900 tracking-tight">
-                  REFLECT TOTAL SOLUTIONS (PVT) LTD
+                  {getCompanyBranding().nameUpper}
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Commercial Brand Activation & Production Management
+                <p className="text-xs text-slate-600 font-medium mt-0.5">
+                  {getCompanyBranding().address}
                 </p>
-                <p className="text-xs text-slate-500">Colombo, Sri Lanka</p>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {getCompanyBranding().tagline}
+                </p>
               </div>
 
               <div className="text-right space-y-1">

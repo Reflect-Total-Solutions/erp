@@ -40,6 +40,7 @@ import {
 import { useAdminData } from "@/context/admin-data-context";
 import { ApprovalWorkflowTracker } from "@/components/admin/approvals/approval-workflow-tracker";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
 import { Modal } from "@/components/admin/ui/modal";
 import { BulkInvoiceUploadModal } from "@/components/admin/modals/bulk-invoice-upload-modal";
 import { EditJobCostsModal } from "@/components/admin/modals/edit-job-costs-modal";
@@ -592,8 +593,16 @@ export function JobDetailsView({ jobId }: JobDetailsViewProps) {
 
   return (
     <div className="space-y-5">
+      <CompanyPrintHeader
+        title={`Job Financial & Quotation Report — ${currentJob.jobCode || currentJob.name}`}
+        subtitle={`Client: ${currentJob.clientName || "—"} | Status: ${currentJob.status}`}
+        rightLines={[
+          `Job Date: ${currentJob.date}`,
+          `Printed: ${new Date().toLocaleString()}`,
+        ]}
+      />
       {/* Back button */}
-      <div>
+      <div className="print:hidden">
         <Link
           href="/admin/jobs"
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-blue-600 transition-colors"

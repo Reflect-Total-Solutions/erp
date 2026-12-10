@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
+import { Printer } from "lucide-react";
 import { Pagination } from "@/components/admin/ui/pagination";
 import { SearchField } from "@/components/admin/ui/search-field";
 import { FilterSelect } from "@/components/admin/ui/filter-controls";
@@ -196,7 +198,12 @@ export function SupplierPaymentHistoryView() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-slate-200">
+      <CompanyPrintHeader
+        title="Supplier Payment Ledger & Receipts History"
+        subtitle="Audit log of partial payments, full settlements, bank disbursements, and reversals"
+        rightLines={[`Printed: ${new Date().toLocaleString()}`]}
+      />
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-slate-200 print:hidden">
         <div>
           <h2 className="text-xl font-bold text-slate-900">Supplier Payment History</h2>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -205,6 +212,14 @@ export function SupplierPaymentHistoryView() {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Printer className="h-3.5 w-3.5 text-slate-500" />
+            <span>Print / PDF</span>
+          </button>
           <button
             type="button"
             onClick={() => setRefreshTick((t) => t + 1)}

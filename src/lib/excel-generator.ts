@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 import { Job, JobCostCategory, JobCostItem, JobCostSummary } from "@/types/admin";
 import { roundFinancial } from "@/lib/financial";
+import { getCompanyBranding } from "@/lib/company-info";
 
 /**
  * Builds a formatted Processed Quotation Excel workbook (.xlsx) from a Job object
@@ -14,9 +15,11 @@ export function generateProcessedQuotationWorkbook(
   const wb = XLSX.utils.book_new();
 
   const rows: (string | number)[][] = [];
+  const brand = getCompanyBranding();
 
   // Header banner
-  rows.push(["REFLECT TOTAL SOLUTIONS (PVT) LTD"]);
+  rows.push([brand.nameUpper]);
+  rows.push([brand.address]);
   rows.push(["COMMERCIAL PROJECT COSTING & QUOTATION"]);
   rows.push([]); // blank row
 

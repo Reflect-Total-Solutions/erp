@@ -859,6 +859,14 @@ export interface JobCostItemBudgetInfo {
   draftPoAmount: number;
   remainingBudget: number;
   isFullyAllocated: boolean;
+  isLockedByPendingPo?: boolean;
+  lockedByPoId?: string | null;
+  lockedByPoNumber?: string | null;
+  lockedByPoStatus?: string | null;
+  priorPoTraceCount?: number;
+  lastPoTraceNumber?: string | null;
+  lastPoTraceStatus?: string | null;
+  componentAvailabilityStatus?: "AVAILABLE" | "PENDING_PO_TRACE" | "AVAILABLE_AGAIN";
 }
 
 export interface PurchaseOrderDepartmentAllocation {
@@ -1227,6 +1235,9 @@ export interface IouSettlementExpenseLine {
   unit?: string | null;
   unitPrice?: number | null;
   amount: number;
+  paymentSource?: "COMPANY_ADVANCE" | "EMPLOYEE_PERSONAL" | "SPLIT";
+  companyAdvanceAmount?: number;
+  personalMoneyAmount?: number;
   notes?: string | null;
   status: "ACTIVE" | "CANCELLED" | string;
   cancellationReason?: string | null;
@@ -1247,11 +1258,45 @@ export interface IouSettlementAuditLogItem {
   createdAt: string;
 }
 
+export interface EmployeeReimbursementPaymentItem {
+  id: string;
+  paymentNumber: string;
+  settlementId: string;
+  settlementNumber?: string | null;
+  iouId: string;
+  iouNumber?: string | null;
+  jobId: string;
+  jobCode?: string | null;
+  jobName?: string | null;
+  employeeId: string;
+  employeeCode?: string | null;
+  employeeName?: string | null;
+  employeeEmail?: string | null;
+  paymentDate: string;
+  amount: number;
+  paymentMethod: string;
+  referenceNumber?: string | null;
+  notes?: string | null;
+  hasAttachment?: boolean;
+  attachmentName?: string | null;
+  attachmentUrl?: string | null;
+  attachmentSize?: string | null;
+  attachmentMimeType?: string | null;
+  status: "ACTIVE" | "REVERSED" | string;
+  reversedAt?: string | null;
+  reversedByName?: string | null;
+  reversalReason?: string | null;
+  createdByName?: string | null;
+  createdAt: string;
+}
+
 export interface IouSettlement {
   id: string;
   settlementNumber: string;
   iouId: string;
   iouNumber?: string;
+  iouRequestedAmount?: number;
+  iouApprovedAmount?: number;
   iouAmountIssued?: number;
   iouRemainingBalance?: number;
   jobId: string;
@@ -1259,13 +1304,21 @@ export interface IouSettlement {
   jobName?: string;
   clientName?: string | null;
   employeeId: string;
+  employeeCode?: string | null;
   employeeName?: string;
   employeeEmail?: string | null;
   settlementDate: string;
   status: IouSettlementStatus;
   totalExpenseAmount: number;
+  companyAdvanceUtilized?: number;
+  employeePersonalContribution?: number;
+  unusedCompanyAdvance?: number;
+  reimbursementPaidAmount?: number;
+  employeeReimbursementPayable?: number;
+  reimbursementStatus?: "NONE" | "PENDING" | "PARTIALLY_PAID" | "PAID" | string;
   amountReturnedOnIou?: number;
   reimbursementDueOnIou?: number;
+  employeeReimbursementPayments?: EmployeeReimbursementPaymentItem[];
   notes?: string | null;
   requiresReapproval?: boolean;
   reapprovalReason?: string | null;
@@ -1328,6 +1381,7 @@ export interface Iou {
   requestedById: string;
   requestedByName?: string;
   requestedByEmail?: string | null;
+  requestedByEmployeeCode?: string | null;
   iouDate: string;
   purpose: string;
   notes?: string | null;
@@ -1345,6 +1399,9 @@ export interface Iou {
   status: IouStatus;
   issueMethod?: string | null;
   issueReference?: string | null;
+  advanceOverrideReason?: string | null;
+  companyAdvanceUtilized?: number;
+  employeePersonalContribution?: number;
   submittedById?: string | null;
   submittedByName?: string | null;
   submittedAt?: string | null;

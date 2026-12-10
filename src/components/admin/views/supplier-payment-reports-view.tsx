@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { useAdminData } from "@/context/admin-data-context";
 import { StatusBadge } from "@/components/admin/ui/badge";
+import { CompanyPrintHeader } from "@/components/admin/ui/company-print-header";
+import { jsonToSheetWithCompanyHeader } from "@/lib/company-info";
 import { SearchField } from "@/components/admin/ui/search-field";
 import { FilterSelect } from "@/components/admin/ui/filter-controls";
 import { ViewSupplierInvoiceModal } from "@/components/admin/modals/view-supplier-invoice-modal";
@@ -156,26 +158,31 @@ export function SupplierPaymentReportsView() {
     if (!report) return;
     try {
       const wb = XLSX.utils.book_new();
+      const meta = [`Generated: ${new Date().toISOString()}`];
 
-      const summarySheet = XLSX.utils.json_to_sheet([
-        { Metric: "Total Eligible Invoices", Value: report.summary.totalInvoices },
-        { Metric: "Total Payable Billed (Rs.)", Value: report.summary.totalPayableAmount },
-        { Metric: "Total Paid Settled (Rs.)", Value: report.summary.totalPaidAmount },
-        { Metric: "Total Outstanding Balance (Rs.)", Value: report.summary.totalOutstandingAmount },
-        { Metric: "Overdue Invoices Count", Value: report.summary.overdueCount },
-        { Metric: "Overdue Payable Amount (Rs.)", Value: report.summary.overdueAmount },
-        { Metric: "Due Within 7 Days Count", Value: report.summary.dueSoonCount },
-        { Metric: "Due Within 7 Days Amount (Rs.)", Value: report.summary.dueSoonAmount },
-        { Metric: "Active Payment Transactions", Value: report.summary.paymentTransactionsCount },
-        { Metric: "Reversed Transactions", Value: report.summary.reversedCount },
-        { Metric: "Current / Not Overdue (Rs.)", Value: report.agingBuckets.currentAmount },
-        { Metric: "1-30 Days Overdue (Rs.)", Value: report.agingBuckets.days1To30Amount },
-        { Metric: "31-60 Days Overdue (Rs.)", Value: report.agingBuckets.days31To60Amount },
-        { Metric: "60+ Days Overdue (Rs.)", Value: report.agingBuckets.days60PlusAmount },
-      ]);
+      const summarySheet = jsonToSheetWithCompanyHeader(
+        [
+          { Metric: "Total Eligible Invoices", Value: report.summary.totalInvoices },
+          { Metric: "Total Payable Billed (Rs.)", Value: report.summary.totalPayableAmount },
+          { Metric: "Total Paid Settled (Rs.)", Value: report.summary.totalPaidAmount },
+          { Metric: "Total Outstanding Balance (Rs.)", Value: report.summary.totalOutstandingAmount },
+          { Metric: "Overdue Invoices Count", Value: report.summary.overdueCount },
+          { Metric: "Overdue Payable Amount (Rs.)", Value: report.summary.overdueAmount },
+          { Metric: "Due Within 7 Days Count", Value: report.summary.dueSoonCount },
+          { Metric: "Due Within 7 Days Amount (Rs.)", Value: report.summary.dueSoonAmount },
+          { Metric: "Active Payment Transactions", Value: report.summary.paymentTransactionsCount },
+          { Metric: "Reversed Transactions", Value: report.summary.reversedCount },
+          { Metric: "Current / Not Overdue (Rs.)", Value: report.agingBuckets.currentAmount },
+          { Metric: "1-30 Days Overdue (Rs.)", Value: report.agingBuckets.days1To30Amount },
+          { Metric: "31-60 Days Overdue (Rs.)", Value: report.agingBuckets.days31To60Amount },
+          { Metric: "60+ Days Overdue (Rs.)", Value: report.agingBuckets.days60PlusAmount },
+        ],
+        "SUPPLIER PAYMENT REPORT — EXECUTIVE SUMMARY",
+        meta
+      );
       XLSX.utils.book_append_sheet(wb, summarySheet, "Executive Summary");
 
-      const supSheet = XLSX.utils.json_to_sheet(
+      const supSheet = jsonToSheetWithCompanyHeader(
         report.supplierBreakdown.map((s) => ({
           "Supplier Code": s.supplierCode,
           "Supplier Name": s.supplierName,
@@ -185,11 +192,13 @@ export function SupplierPaymentReportsView() {
           "Outstanding Balance": s.outstandingBalance,
           "Overdue Invoices": s.overdueCount,
           "Overdue Balance": s.overdueBalance,
-        }))
+        })),
+        "SUPPLIER PAYABLES BY SUPPLIER",
+        meta
       );
       XLSX.utils.book_append_sheet(wb, supSheet, "By Supplier");
 
-      const jobSheet = XLSX.utils.json_to_sheet(
+      const jobSheet = jsonToSheetWithCompanyHeader(
         report.jobBreakdown.map((j) => ({
           "Job Code": j.jobCode,
           "Job Name": j.jobName,
@@ -199,11 +208,13 @@ export function SupplierPaymentReportsView() {
           "Total Paid": j.totalPaid,
           "Outstanding Balance": j.outstandingBalance,
           "Overdue Balance": j.overdueBalance,
-        }))
+        })),
+        "SUPPLIER PAYABLES BY JOB",
+        meta
       );
       XLSX.utils.book_append_sheet(wb, jobSheet, "By Job");
 
-      const invSheet = XLSX.utils.json_to_sheet(
+      const invSheet = jsonToSheetWithCompanyHeader(
         report.invoiceLedger.map((inv) => ({
           "Invoice #": inv.invoiceNumber,
           "Supplier Name": inv.supplierName,
@@ -218,11 +229,13 @@ export function SupplierPaymentReportsView() {
           "Outstanding Balance": inv.outstandingBalance ?? 0,
           "Payment Status": inv.paymentStatus || inv.status,
           Countdown: inv.countdown?.label || "",
-        }))
+        })),
+        "SUPPLIER INVOICES LEDGER",
+        meta
       );
       XLSX.utils.book_append_sheet(wb, invSheet, "Invoices Ledger");
 
-      const paySheet = XLSX.utils.json_to_sheet(
+      const paySheet = jsonToSheetWithCompanyHeader(
         report.paymentLedger.map((p) => ({
           "Payment #": p.paymentNumber,
           "Payment Date": p.paymentDate,
@@ -235,7 +248,9 @@ export function SupplierPaymentReportsView() {
           Amount: p.amount,
           Status: p.status,
           "Reversal Reason": p.reversalReason || "",
-        }))
+        })),
+        "SUPPLIER PAYMENTS LEDGER",
+        meta
       );
       XLSX.utils.book_append_sheet(wb, paySheet, "Payments Ledger");
 
@@ -271,8 +286,13 @@ export function SupplierPaymentReportsView() {
 
   return (
     <div className="space-y-5">
+      <CompanyPrintHeader
+        title="Supplier Payables, Aging & Payment Report"
+        subtitle="Overdue aging analysis, payables by supplier & job, and payment transaction ledger"
+        rightLines={[`Generated: ${new Date().toLocaleString()}`]}
+      />
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-slate-200">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-slate-200 print:hidden">
         <div>
           <h2 className="text-xl font-bold text-slate-900">
             Supplier Payables, Aging &amp; Payment Reports

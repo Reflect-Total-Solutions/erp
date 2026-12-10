@@ -7,6 +7,7 @@ import { Decimal, roundFinancial } from "@/lib/financial";
 import { parseDateKeyToUtcMidnight, toDateKey } from "@/lib/supplier-payment-date";
 import { iouCreateSchema } from "@/lib/validations/iou";
 import { isJobEligibleForIou, validateSelectedJobComponentIds } from "@/lib/iou-calculations";
+import { COMPANY_NAME_UPPER, COMPANY_ADDRESS } from "@/lib/company-info";
 import {
   buildIouVisibilityWhere,
   generateNextIouNumberTx,
@@ -215,6 +216,10 @@ export async function GET(req: NextRequest) {
         "Status",
       ];
       const lines = [
+        [COMPANY_NAME_UPPER].map(csvCell).join(","),
+        [COMPANY_ADDRESS].map(csvCell).join(","),
+        ["IOU MANAGEMENT REGISTER"].map(csvCell).join(","),
+        "",
         headers.map(csvCell).join(","),
         ...serialized.map((r: any) =>
           [

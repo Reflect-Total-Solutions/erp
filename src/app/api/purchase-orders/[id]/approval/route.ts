@@ -6,7 +6,11 @@ import { canUserAccessRecord } from "@/lib/data-visibility";
 import { logAuditEvent } from "@/lib/audit";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { poApprovalActionSchema } from "@/lib/validations/purchase-order";
-import { validatePoItemsAndBudget } from "@/lib/po-helpers";
+import {
+  acquirePoComponentLocksTx,
+  releasePoComponentLocksTx,
+  validatePoItemsAndBudget,
+} from "@/lib/po-helpers";
 import {
   WORKFLOW_DETAIL_INCLUDE,
   executeApprovalWorkflowActionTx,
@@ -279,6 +283,15 @@ export async function POST(
       let finalHistoryAction: string = action;
 
       if (action === "SUBMIT") {
+        await acquirePoComponentLocksTx(tx, {
+          jobId: po.jobId,
+          purchaseOrderId: id,
+          poNumber: po.poNumber,
+          poStatus: "PENDING",
+          items: po.items || [],
+          actorUserId: session.userId,
+        });
+
         workflowOutcome = await startApprovalWorkflowTx(tx, {
           moduleKey: "purchaseOrders",
           operationKey: "PO_APPROVAL",
@@ -349,6 +362,16 @@ export async function POST(
           updatedById: session.userId,
         },
       });
+
+      if (["APPROVED", "REJECTED", "CANCELLED", "DRAFT"].includes(finalNextStatus)) {
+        await releasePoComponentLocksTx(tx, {
+          purchaseOrderId: id,
+          poNumber: po.poNumber,
+          newPoStatus: finalNextStatus,
+          actorUserId: session.userId,
+          reason: trimmedReason || outcomeMessage,
+        });
+      }
 
       await (tx.purchaseOrderApprovalHistory as any).create({
         data: {

@@ -14,7 +14,11 @@ import { recalculateJobFinances } from "@/lib/financial-recalculation";
 import { poCreateSchema } from "@/lib/validations/purchase-order";
 import { computePurchaseOrderFinancials, isJobEligibleForPo } from "@/lib/po-financial";
 import { generateNextPoNumberTx } from "@/lib/po-number";
-import { serializePurchaseOrder, validatePoItemsAndBudget } from "@/lib/po-helpers";
+import {
+  acquirePoComponentLocksTx,
+  serializePurchaseOrder,
+  validatePoItemsAndBudget,
+} from "@/lib/po-helpers";
 import { generatePoReportCsv } from "@/lib/po-excel-generator";
 
 // GET /api/purchase-orders
@@ -645,6 +649,15 @@ export async function POST(req: NextRequest) {
       });
 
       if (isSubmit) {
+        await acquirePoComponentLocksTx(tx, {
+          jobId: job.id,
+          purchaseOrderId: po.id,
+          poNumber: finalPoNumber,
+          poStatus: "PENDING",
+          items: input.items,
+          actorUserId: session.userId,
+        });
+
         await (tx.purchaseOrderApprovalHistory as any).create({
           data: {
             purchaseOrderId: po.id,
@@ -716,10 +729,13 @@ export async function POST(req: NextRequest) {
     if (uploadedPaths.length > 0) {
       await cleanupOrphanedStorageFiles(uploadedPaths, PURCHASE_ORDERS_BUCKET);
     }
-    console.error("POST /api/purchase-orders error:", err);
+    const statusCode = err?.status || 500;
+    if (statusCode >= 500) {
+      console.error("POST /api/purchase-orders error:", err);
+    }
     return NextResponse.json(
-      { success: false, error: err?.message || "Failed to create Purchase Order." },
-      { status: 500 }
+      { success: false, code: err?.code, error: err?.message || "Failed to create Purchase Order." },
+      { status: statusCode }
     );
   }
 }

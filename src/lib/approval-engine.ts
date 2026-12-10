@@ -860,6 +860,25 @@ export async function syncBusinessRecordApprovalOutcomeTx(
         newData: { status: outcome, stageOrder, stageName },
       },
     });
+    if ((tx as any).poComponentLock) {
+      const heldLocks = await (tx.poComponentLock as any).findMany({
+        where: { purchaseOrderId: po.id },
+        select: { jobCostItemId: true },
+      });
+      if (heldLocks.length > 0) {
+        await (tx.poComponentLock as any).deleteMany({ where: { purchaseOrderId: po.id } });
+        await tx.purchaseOrderAuditLog.create({
+          data: {
+            purchaseOrderId: po.id,
+            userId: actorUserId,
+            action: "COMPONENT_RELEASED",
+            reason: `Released ${heldLocks.length} component lock(s) after workflow outcome ${outcome}.`,
+            previousData: { releasedCostItemIds: heldLocks.map((l: any) => l.jobCostItemId) },
+            newData: { newPoStatus: outcome },
+          },
+        });
+      }
+    }
     await recalculateJobFinances(po.jobId, tx);
   } else if (workflow.moduleKey === "ious") {
     const iou = await tx.iou.findUnique({
@@ -920,6 +939,19 @@ export async function syncBusinessRecordApprovalOutcomeTx(
   } else if (workflow.moduleKey === "iouSettlements") {
     const settlement = await tx.iouSettlement.findUnique({ where: { id: workflow.recordId } });
     if (!settlement) return;
+    if (outcome === "APPROVED") {
+      const pendingOverruns = await tx.additionalCostApproval.count({
+        where: { settlementId: settlement.id, status: "PENDING" },
+      });
+      if (pendingOverruns > 0) {
+        throw Object.assign(
+          new Error(
+            `Cannot finalize settlement approval while ${pendingOverruns} Additional Cost Approval request(s) remain PENDING.`
+          ),
+          { status: 422 }
+        );
+      }
+    }
     await tx.iouSettlement.update({
       where: { id: settlement.id },
       data: {
