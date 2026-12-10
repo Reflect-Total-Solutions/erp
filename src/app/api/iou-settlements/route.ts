@@ -24,9 +24,7 @@ import {
   buildSettlementVisibilityWhere,
   canUserAccessIouRecord,
   checkIouExpenseDuplicateRisks,
-  dispatchEmployeeReimbursementNotificationsTx,
   generateNextSettlementNumberTx,
-  getFinanceReimbursementUserIdsTx,
   recalculateIouFinancesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
@@ -694,8 +692,8 @@ export async function POST(req: NextRequest) {
             employeePersonalContribution: initialReimbSummary.employeePersonalContribution.toFixed(2),
             unusedCompanyAdvance: initialReimbSummary.unusedCompanyAdvance.toFixed(2),
             reimbursementPaidAmount: "0.00",
-            employeeReimbursementPayable: initialReimbSummary.employeePersonalContribution.toFixed(2),
-            reimbursementStatus: initialReimbSummary.reimbursementStatus,
+            employeeReimbursementPayable: "0.00",
+            reimbursementStatus: "NONE",
             notes: notes?.trim() || null,
             submittedById: submitImmediately ? session.userId : null,
             submittedAt: submitImmediately ? now : null,
@@ -858,28 +856,6 @@ export async function POST(req: NextRequest) {
           jobId: iou.jobId,
           submittedById: session.userId,
         });
-
-        if (initialReimbSummary.employeePersonalContribution > 0) {
-          const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
-          await dispatchEmployeeReimbursementNotificationsTx(tx, {
-            userIds: financeUserIds,
-            type: "EMPLOYEE_REIMBURSEMENT_CREATED",
-            title: `Employee Reimbursement Payable — ${settlementNumber}`,
-            message: `${iou.requestedBy?.name || "Employee"} spent LKR ${initialReimbSummary.employeePersonalContribution.toFixed(
-              2
-            )} of personal funds on ${settlementNumber} (${iou.job.jobCode}).`,
-            linkUrl: `/admin/iou-settlements/${created.id}`,
-            dedupKeyPrefix: `ermb:created:${created.id}`,
-            metadata: {
-              settlementId: created.id,
-              settlementNumber,
-              iouId: iou.id,
-              jobId: iou.jobId,
-              employeeId: iou.requestedById,
-              amountPayable: initialReimbSummary.employeePersonalContribution,
-            },
-          });
-        }
       }
 
       return created.id;

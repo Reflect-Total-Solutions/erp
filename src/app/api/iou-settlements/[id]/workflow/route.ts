@@ -429,31 +429,16 @@ export async function POST(
         });
       }
 
-      let personalContribNum = 0;
       let payableNum = 0;
       if (caps.hasSettlementExt) {
         const refreshedAmounts = await (tx.iouSettlement as any).findUnique({
           where: { id },
-          select: { employeePersonalContribution: true, employeeReimbursementPayable: true },
+          select: { employeeReimbursementPayable: true },
         });
-        personalContribNum = Number(refreshedAmounts?.employeePersonalContribution || 0);
         payableNum = Number(refreshedAmounts?.employeeReimbursementPayable || 0);
       }
 
-      if (action === "SUBMIT" && personalContribNum > 0) {
-        const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
-        await dispatchEmployeeReimbursementNotificationsTx(tx, {
-          userIds: financeUserIds,
-          type: "EMPLOYEE_REIMBURSEMENT_CREATED",
-          title: `Employee Reimbursement Payable — ${settlement.settlementNumber}`,
-          message: `${settlement.employee?.name || "Employee"} submitted ${settlement.settlementNumber} with LKR ${personalContribNum.toFixed(
-            2
-          )} in employee personal expenses awaiting review.`,
-          linkUrl: `/admin/iou-settlements/${id}`,
-          dedupKeyPrefix: `ermb:created:${id}`,
-          metadata: { settlementId: id, settlementNumber: settlement.settlementNumber, amountPayable: payableNum },
-        });
-      } else if (nextStatus === "APPROVED" && payableNum > 0) {
+      if (nextStatus === "APPROVED" && payableNum > 0) {
         const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
         await dispatchEmployeeReimbursementNotificationsTx(tx, {
           userIds: [...financeUserIds, settlement.employeeId],

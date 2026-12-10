@@ -5,7 +5,11 @@ import {
   getActiveAdminUserIdsTx,
 } from "@/lib/approval-notifications";
 import { recalculateJobFinances } from "@/lib/financial-recalculation";
-import { recalculateIouFinancesTx } from "@/lib/iou-helpers";
+import {
+  dispatchEmployeeReimbursementNotificationsTx,
+  getFinanceReimbursementUserIdsTx,
+  recalculateIouFinancesTx,
+} from "@/lib/iou-helpers";
 import {
   buildIouSelect,
   buildIouSettlementSelect,
@@ -988,6 +992,36 @@ export async function syncBusinessRecordApprovalOutcomeTx(
       },
     });
     await recalculateIouFinancesTx(settlement.iouId, tx);
+    if (outcome === "APPROVED" && setCaps.hasSettlementExt) {
+      const postSet = await tx.iouSettlement.findUnique({
+        where: { id: settlement.id },
+        select: {
+          employeeId: true,
+          settlementNumber: true,
+          employeeReimbursementPayable: true,
+          employee: { select: { name: true } },
+        },
+      });
+      const payableNum = Number(postSet?.employeeReimbursementPayable || 0);
+      if (payableNum > 0) {
+        const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
+        await dispatchEmployeeReimbursementNotificationsTx(tx, {
+          userIds: [...financeUserIds, settlement.employeeId],
+          type: "EMPLOYEE_REIMBURSEMENT_APPROVED",
+          title: `Reimbursement Payable Approved — ${settlement.settlementNumber}`,
+          message: `Settlement ${settlement.settlementNumber} is approved with LKR ${payableNum.toFixed(
+            2
+          )} reimbursement payable to ${postSet?.employee?.name || "Employee"}.`,
+          linkUrl: `/admin/employee-reimbursements`,
+          dedupKeyPrefix: `ermb:approved:${settlement.id}:${payableNum.toFixed(2)}`,
+          metadata: {
+            settlementId: settlement.id,
+            settlementNumber: settlement.settlementNumber,
+            amountPayable: payableNum,
+          },
+        });
+      }
+    }
   } else if (workflow.moduleKey === "additionalApprovals") {
     const reqRec = await tx.additionalCostApproval.findUnique({
       where: { id: workflow.recordId },

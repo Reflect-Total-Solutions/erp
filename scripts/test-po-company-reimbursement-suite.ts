@@ -22,6 +22,7 @@ import {
 import { computeJobFinancialAnalysis } from "../src/lib/job-financial-analysis";
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_MODULES } from "../src/lib/permissions";
 import { iouSettlementLineInputSchema } from "../src/lib/validations/iou";
+import { serializeIouSettlement } from "../src/lib/iou-helpers";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -413,4 +414,42 @@ test("Schema compatibility builders strip un-migrated columns/relations when liv
   assert.equal("paymentSource" in cleanItemWrite, false);
   assert.equal("personalMoneyAmount" in cleanItemWrite, false);
   assert.equal(cleanItemWrite.amount, "500.00");
+});
+
+test("Employee reimbursement payable only becomes active when IOU Settlement status is APPROVED", () => {
+  const baseRow = {
+    id: "set_1",
+    settlementNumber: "IOU-SET-2026-0001",
+    iouId: "iou_1",
+    iou: { iouNumber: "IOU-2026-0001", amountIssued: 80000 },
+    jobId: "job_1",
+    job: { jobCode: "JOB-001", name: "Test Job" },
+    employeeId: "emp_1",
+    employee: { id: "emp_1", name: "Employee A", email: "a@test.com" },
+    settlementDate: "2026-12-10T00:00:00.000Z",
+    totalExpenseAmount: 83000,
+    items: [
+      {
+        id: "it_1",
+        status: "ACTIVE",
+        amount: 83000,
+        paymentSource: "SPLIT",
+        companyAdvanceAmount: 80000,
+        personalMoneyAmount: 3000,
+      },
+    ],
+    employeeReimbursementPayments: [],
+  };
+
+  for (const nonApprovedStatus of ["DRAFT", "SUBMITTED", "REJECTED", "CANCELLED"]) {
+    const res = serializeIouSettlement({ ...baseRow, status: nonApprovedStatus });
+    assert.equal(res.employeePersonalContribution, 3000);
+    assert.equal(res.employeeReimbursementPayable, 0);
+    assert.equal(res.reimbursementStatus, "NONE");
+  }
+
+  const approvedRes = serializeIouSettlement({ ...baseRow, status: "APPROVED" });
+  assert.equal(approvedRes.employeePersonalContribution, 3000);
+  assert.equal(approvedRes.employeeReimbursementPayable, 3000);
+  assert.equal(approvedRes.reimbursementStatus, "PENDING");
 });

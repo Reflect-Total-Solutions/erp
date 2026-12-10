@@ -244,6 +244,7 @@ export async function recalculateIouFinancesTx(
       items: s.items || [],
       employeeReimbursementPayments: s.employeeReimbursementPayments || [],
     });
+    const isApprovedSettlement = String(s.status || "").toUpperCase() === "APPROVED";
     await (tx.iouSettlement as any).update({
       where: { id: s.id },
       data: sanitizeSettlementWriteData(
@@ -253,8 +254,10 @@ export async function recalculateIouFinancesTx(
           employeePersonalContribution: sSummary.employeePersonalContribution.toFixed(2),
           unusedCompanyAdvance: sSummary.unusedCompanyAdvance.toFixed(2),
           reimbursementPaidAmount: sSummary.reimbursementPaidAmount.toFixed(2),
-          employeeReimbursementPayable: sSummary.employeeReimbursementPayable.toFixed(2),
-          reimbursementStatus: sSummary.reimbursementStatus,
+          employeeReimbursementPayable: isApprovedSettlement
+            ? sSummary.employeeReimbursementPayable.toFixed(2)
+            : "0.00",
+          reimbursementStatus: isApprovedSettlement ? sSummary.reimbursementStatus : "NONE",
         },
         caps
       ),
@@ -1114,6 +1117,7 @@ export function serializeIouSettlement(s: any) {
     createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : "",
   }));
 
+  const isApprovedSettlement = String(s.status || "").toUpperCase() === "APPROVED";
   const sSummary = computeSettlementReimbursementSummary({
     iouAmountIssued: s.iou?.amountIssued ?? 0,
     items: s.items || [],
@@ -1154,14 +1158,16 @@ export function serializeIouSettlement(s: any) {
     reimbursementPaidAmount: s.employeeReimbursementPayments
       ? sSummary.reimbursementPaidAmount
       : Number(s.reimbursementPaidAmount || 0),
-    employeeReimbursementPayable:
-      s.items && s.employeeReimbursementPayments
-        ? sSummary.employeeReimbursementPayable
-        : Number(s.employeeReimbursementPayable || 0),
-    reimbursementStatus:
-      s.items && s.employeeReimbursementPayments
-        ? sSummary.reimbursementStatus
-        : s.reimbursementStatus || "NONE",
+    employeeReimbursementPayable: !isApprovedSettlement
+      ? 0
+      : s.items && s.employeeReimbursementPayments
+      ? sSummary.employeeReimbursementPayable
+      : Number(s.employeeReimbursementPayable || 0),
+    reimbursementStatus: !isApprovedSettlement
+      ? "NONE"
+      : s.items && s.employeeReimbursementPayments
+      ? sSummary.reimbursementStatus
+      : s.reimbursementStatus || "NONE",
     employeeReimbursementPayments: empPayments,
     notes: s.notes || null,
     requiresReapproval: Boolean(s.requiresReapproval),

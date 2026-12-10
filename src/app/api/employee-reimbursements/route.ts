@@ -83,7 +83,7 @@ export async function GET(req: NextRequest) {
 
     const where: any = {
       deletedAt: null,
-      status: { not: "CANCELLED" },
+      status: "APPROVED",
       employeePersonalContribution: { gt: 0 },
     };
 
@@ -134,7 +134,7 @@ export async function GET(req: NextRequest) {
 
     const baseVisibleWhere: any = {
       deletedAt: null,
-      status: { not: "CANCELLED" },
+      status: "APPROVED",
       employeePersonalContribution: { gt: 0 },
       ...(visWhere.OR ? { OR: visWhere.OR } : {}),
     };

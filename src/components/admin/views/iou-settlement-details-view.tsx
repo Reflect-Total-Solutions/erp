@@ -628,6 +628,12 @@ export function IouSettlementDetailsView({ settlementId }: { settlementId: strin
           </div>
         </div>
 
+        {st !== "APPROVED" && (settlement.employeePersonalContribution || 0) > 0 && (
+          <div className="px-4 py-2 bg-amber-50/70 border-t border-amber-200 text-[11px] font-medium text-amber-800">
+            Reimbursement payable is released to Employee Reimbursements only after this IOU Settlement is Approved.
+          </div>
+        )}
+
         {(settlement.employeeReimbursementPayments || []).length > 0 && (
           <div className="border-t border-slate-200 overflow-x-auto">
             <table className="w-full text-left text-xs">
