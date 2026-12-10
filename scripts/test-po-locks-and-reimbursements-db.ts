@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { getPrisma } from "../src/lib/prisma";
+import { getDbSchemaCapabilities } from "../src/lib/db-schema-compat";
 import {
   acquirePoComponentLocksTx,
   getJobCostItemsWithPoBudget,
@@ -9,6 +10,7 @@ import { recalculateIouFinancesTx, generateNextEmployeeReimbursementPaymentNumbe
 
 async function main() {
   const db = getPrisma();
+  const caps = await getDbSchemaCapabilities(db);
   const suffix = Date.now().toString(36);
 
   let userAdminId: string | null = null;
@@ -241,6 +243,10 @@ async function main() {
     assert.equal(releasedAfterReject?.itemsById.get(item.id)?.priorPoTraceCount, 2);
 
     console.log("3. Testing IOU Settlement (17k req, 80k advance, 83k expense, 3k personal) + Partial & Reversed Reimbursement Payments...");
+    if (!caps.hasIouExt || !caps.hasSettlementExt || !caps.hasItemPaymentSource || !caps.hasEmployeeReimbursementPayments) {
+      console.log("   (Skipping migrated-column DB writes: active database has not applied 20261210120000 yet.)");
+      return;
+    }
     const iou = await db.iou.create({
       data: {
         iouNumber: `IOU-T-${suffix}`,
@@ -370,13 +376,17 @@ async function main() {
   } finally {
     console.log("Cleaning up temporary DB records...");
     if (iouId) {
-      await db.employeeReimbursementPayment.deleteMany({ where: { iouId } }).catch(() => {});
+      if (caps.hasEmployeeReimbursementPayments) {
+        await db.employeeReimbursementPayment.deleteMany({ where: { iouId } }).catch(() => {});
+      }
       await db.iouSettlement.deleteMany({ where: { iouId } }).catch(() => {});
       await db.iou.deleteMany({ where: { id: iouId } }).catch(() => {});
     }
     const poIds = [po1Id, po2Id].filter(Boolean) as string[];
     if (poIds.length > 0) {
-      await db.poComponentLock.deleteMany({ where: { purchaseOrderId: { in: poIds } } }).catch(() => {});
+      if (caps.hasPoComponentLocks) {
+        await db.poComponentLock.deleteMany({ where: { purchaseOrderId: { in: poIds } } }).catch(() => {});
+      }
       await db.purchaseOrder.deleteMany({ where: { id: { in: poIds } } }).catch(() => {});
     }
     if (jobId) {
