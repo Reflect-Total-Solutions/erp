@@ -329,14 +329,22 @@ export function computeJobFinancialAnalysis({
   }
   addlExpDec = roundFinancial(addlExpDec, 2);
 
-  // 3B. Approved IOU Settlement Actual Expenses (strictly APPROVED settlements, ACTIVE lines)
-  // Note: IOU cash advances, returns, and reimbursements are NEVER counted here.
+  // 3B. Approved IOU Settlement Actual Expenses (strictly APPROVED / PARTIALLY_APPROVED settlements, ACTIVE + APPROVED lines)
+  // Note: Pending or rejected items, IOU cash advances, returns, and reimbursements are NEVER counted here.
   const approvedIouExpenses = (iouSettlementExpenses || []).filter((item) => {
     if (!item) return false;
     if (String(item.status || "ACTIVE").toUpperCase() !== "ACTIVE") return false;
+    if (
+      item.approvalStatus !== undefined &&
+      item.approvalStatus !== null &&
+      String(item.approvalStatus).toUpperCase() !== "APPROVED"
+    ) {
+      return false;
+    }
     if (item.settlement) {
       if (item.settlement.deletedAt) return false;
-      if (String(item.settlement.status || "").toUpperCase() !== "APPROVED") return false;
+      const st = String(item.settlement.status || "").toUpperCase();
+      if (st !== "APPROVED" && st !== "PARTIALLY_APPROVED") return false;
     }
     return true;
   });

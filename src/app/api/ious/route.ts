@@ -9,6 +9,7 @@ import { iouCreateSchema } from "@/lib/validations/iou";
 import { isJobEligibleForIou, validateSelectedJobComponentIds } from "@/lib/iou-calculations";
 import { COMPANY_NAME_UPPER, COMPANY_ADDRESS } from "@/lib/company-info";
 import {
+  buildIouEmployeeReimbursementPaymentsRelation,
   buildIouVisibilityWhere,
   generateNextIouNumberTx,
   hydrateIouRequestedComponentsFallback,
@@ -180,7 +181,12 @@ export async function GET(req: NextRequest) {
             }),
           },
           returns: { where: { status: "RECORDED" }, select: { id: true, status: true, amount: true } },
-          reimbursements: { where: { status: "PAID" }, select: { id: true, status: true, amount: true } },
+          reimbursements: {
+            where: { status: "PAID" },
+            orderBy: { createdAt: "asc" },
+            select: { id: true, settlementId: true, status: true, amount: true },
+          },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
           _count: { select: { settlements: true } },
         }),
       }),
@@ -442,6 +448,15 @@ export async function POST(req: NextRequest) {
     }
     const selectedComponents = componentValidation.items;
 
+    const isAdmin = session.roles?.some((r) => r.toLowerCase() === "admin");
+    const canAdjustRequested =
+      Boolean(isAdmin) || (await checkSessionPermission(session, "ious", "overrideAdvanceAmount"));
+
+    const origByCostItem = new Map<string, number>();
+    for (const c of selectedComponents) {
+      origByCostItem.set(c.id, roundFinancial(c.totalCost || 0, 2).toNumber());
+    }
+
     const requestedAllocMap = new Map<string, number>();
     let allocationSumDec = new Decimal(0);
     if (componentAllocations && componentAllocations.length > 0) {
@@ -456,13 +471,34 @@ export async function POST(req: NextRequest) {
             { status: 422 }
           );
         }
+        const expectedOrig = origByCostItem.get(alloc.jobCostItemId) ?? 0;
+        if (Math.abs(amtDec.toNumber() - expectedOrig) > 0.01 && !canAdjustRequested) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Requested amount for component must match Job Cost Component original amount (LKR ${expectedOrig.toFixed(
+                2
+              )}) unless authorized for advance adjustment.`,
+            },
+            { status: 403 }
+          );
+        }
         requestedAllocMap.set(alloc.jobCostItemId, amtDec.toNumber());
         allocationSumDec = allocationSumDec.plus(amtDec);
+      }
+    } else if (selectedComponents.length > 0) {
+      // Retrieve full original component amount automatically from JobCostItem
+      for (const comp of selectedComponents) {
+        const compOrig = origByCostItem.get(comp.id) ?? 0;
+        if (compOrig > 0) {
+          requestedAllocMap.set(comp.id, compOrig);
+          allocationSumDec = allocationSumDec.plus(roundFinancial(compOrig, 2));
+        }
       }
     }
 
     const reqAmtDec =
-      requestedAllocMap.size > 0
+      requestedAllocMap.size > 0 && allocationSumDec.gt(0)
         ? roundFinancial(allocationSumDec, 2)
         : roundFinancial(amountRequested, 2);
     const initialStatus = submitImmediately ? "SUBMITTED" : "DRAFT";

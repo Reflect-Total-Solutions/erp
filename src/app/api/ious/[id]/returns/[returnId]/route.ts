@@ -5,6 +5,7 @@ import { checkSessionPermission } from "@/lib/permissions";
 import { logAuditEvent } from "@/lib/audit";
 import { iouReturnCancelSchema } from "@/lib/validations/iou";
 import {
+  buildIouEmployeeReimbursementPaymentsRelation,
   canUserAccessIouRecord,
   recalculateIouFinancesTx,
   serializeIou,
@@ -116,7 +117,8 @@ export async function PATCH(
             }),
           },
           returns: { orderBy: { createdAt: "desc" } },
-          reimbursements: { where: { status: "PAID" } },
+          reimbursements: { where: { status: "PAID" }, orderBy: { createdAt: "asc" } },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
         }),
       });
     });

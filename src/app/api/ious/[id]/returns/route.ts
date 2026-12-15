@@ -8,6 +8,7 @@ import { parseDateKeyToUtcMidnight, toDateKey } from "@/lib/supplier-payment-dat
 import { iouReturnSchema } from "@/lib/validations/iou";
 import { IOU_SETTLEABLE_STATUSES } from "@/lib/iou-calculations";
 import {
+  buildIouEmployeeReimbursementPaymentsRelation,
   canUserAccessIouRecord,
   generateNextReturnNumberTx,
   recalculateIouFinancesTx,
@@ -201,7 +202,8 @@ export async function POST(
               returnedBy: { select: { id: true, name: true } },
             },
           },
-          reimbursements: { where: { status: "PAID" } },
+          reimbursements: { where: { status: "PAID" }, orderBy: { createdAt: "asc" } },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
         }),
       });
 

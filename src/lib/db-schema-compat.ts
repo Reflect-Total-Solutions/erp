@@ -4,6 +4,7 @@
  * Allows the application to run safely against both migrated local databases AND
  * live databases that have not yet run recent additive migrations (never alters DB schema).
  */
+import { hasModelField } from "@/lib/prisma";
 
 export interface DbSchemaCapabilities {
   hasIouExt: boolean;
@@ -11,6 +12,10 @@ export interface DbSchemaCapabilities {
   hasItemPaymentSource: boolean;
   hasPoComponentLocks: boolean;
   hasEmployeeReimbursementPayments: boolean;
+  hasEmployeeReimbursements: boolean;
+  hasCompIssuedAmount: boolean;
+  hasReimbFundIssued: boolean;
+  hasItemLevelApprovals: boolean;
 }
 
 const FULL_CAPABILITIES: DbSchemaCapabilities = {
@@ -19,6 +24,10 @@ const FULL_CAPABILITIES: DbSchemaCapabilities = {
   hasItemPaymentSource: true,
   hasPoComponentLocks: true,
   hasEmployeeReimbursementPayments: true,
+  hasEmployeeReimbursements: true,
+  hasCompIssuedAmount: true,
+  hasReimbFundIssued: true,
+  hasItemLevelApprovals: true,
 };
 
 const g = globalThis as unknown as {
@@ -29,14 +38,33 @@ export function resetDbSchemaCapabilitiesCache(): void {
   delete g.__dbSchemaCaps;
 }
 
+export function clientSupportsItemLevelApprovals(client: any): boolean {
+  if (!client || typeof client !== "object") return true;
+  if ("iouSettlementExpenseApprovalHistory" in client && !client.iouSettlementExpenseApprovalHistory) {
+    return false;
+  }
+  return (
+    hasModelField(client, "IouSettlementExpenseItem", "approvalStatus") &&
+    hasModelField(client, "IouSettlement", "approvedExpenseAmount")
+  );
+}
+
 export async function getDbSchemaCapabilities(client: any): Promise<DbSchemaCapabilities> {
+  const clientItemReady = clientSupportsItemLevelApprovals(client);
   const now = Date.now();
   if (g.__dbSchemaCaps && g.__dbSchemaCaps.expiresAt > now) {
-    return g.__dbSchemaCaps.value;
+    const cached = g.__dbSchemaCaps.value;
+    return {
+      ...cached,
+      hasItemLevelApprovals: cached.hasItemLevelApprovals && clientItemReady,
+    };
   }
 
   if (!client || typeof client.$queryRawUnsafe !== "function") {
-    return FULL_CAPABILITIES;
+    return {
+      ...FULL_CAPABILITIES,
+      hasItemLevelApprovals: clientItemReady,
+    };
   }
 
   try {
@@ -67,16 +95,36 @@ export async function getDbSchemaCapabilities(client: any): Promise<DbSchemaCapa
         EXISTS (
           SELECT 1 FROM information_schema.tables
           WHERE table_schema = 'public' AND table_name = 'employee_reimbursement_payments'
-        ) AS has_emp_reimb_payments
+        ) AS has_emp_reimb_payments,
+        EXISTS (
+          SELECT 1 FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'employee_reimbursements'
+        ) AS has_emp_reimbursements,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'iou_requested_components' AND column_name = 'issued_amount'
+        ) AS has_comp_issued_amount,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'employee_reimbursements' AND column_name = 'actual_fund_issued'
+        ) AS has_reimb_fund_issued,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'iou_settlement_expense_items' AND column_name = 'approval_status'
+        ) AS has_item_level_approvals
     `);
 
-    const row = rows?.[0];
+    const row = rows?.[0] as any;
     const caps: DbSchemaCapabilities = {
       hasIouExt: Boolean(row?.has_iou_ext),
       hasSettlementExt: Boolean(row?.has_settlement_ext),
       hasItemPaymentSource: Boolean(row?.has_item_payment_source),
       hasPoComponentLocks: Boolean(row?.has_po_component_locks),
       hasEmployeeReimbursementPayments: Boolean(row?.has_emp_reimb_payments),
+      hasEmployeeReimbursements: Boolean(row?.has_emp_reimbursements),
+      hasCompIssuedAmount: Boolean(row?.has_comp_issued_amount),
+      hasReimbFundIssued: Boolean(row?.has_reimb_fund_issued),
+      hasItemLevelApprovals: Boolean(row?.has_item_level_approvals),
     };
 
     const allReady =
@@ -84,16 +132,26 @@ export async function getDbSchemaCapabilities(client: any): Promise<DbSchemaCapa
       caps.hasSettlementExt &&
       caps.hasItemPaymentSource &&
       caps.hasPoComponentLocks &&
-      caps.hasEmployeeReimbursementPayments;
+      caps.hasEmployeeReimbursementPayments &&
+      caps.hasEmployeeReimbursements &&
+      caps.hasCompIssuedAmount &&
+      caps.hasReimbFundIssued &&
+      caps.hasItemLevelApprovals;
 
     // Cache indefinitely once fully migrated; re-check every 30s if still waiting on live migration.
     g.__dbSchemaCaps = {
       value: caps,
       expiresAt: allReady ? now + 365 * 24 * 60 * 60 * 1000 : now + 30 * 1000,
     };
-    return caps;
+    return {
+      ...caps,
+      hasItemLevelApprovals: caps.hasItemLevelApprovals && clientItemReady,
+    };
   } catch {
-    return FULL_CAPABILITIES;
+    return {
+      ...FULL_CAPABILITIES,
+      hasItemLevelApprovals: clientItemReady,
+    };
   }
 }
 
@@ -157,6 +215,9 @@ export function buildIouSelect(
   if (!caps.hasEmployeeReimbursementPayments && "employeeReimbursementPayments" in select) {
     delete select.employeeReimbursementPayments;
   }
+  if (!caps.hasEmployeeReimbursements && "employeeReimbursements" in select) {
+    delete select.employeeReimbursements;
+  }
   return select;
 }
 
@@ -200,6 +261,13 @@ export function buildIouSettlementScalarSelect(
           reimbursementStatus: true,
         }
       : {}),
+    ...(caps.hasItemLevelApprovals
+      ? {
+          approvedExpenseAmount: true,
+          rejectedExpenseAmount: true,
+          pendingExpenseAmount: true,
+        }
+      : {}),
   };
 }
 
@@ -213,6 +281,12 @@ export function buildIouSettlementSelect(
   };
   if (!caps.hasEmployeeReimbursementPayments && "employeeReimbursementPayments" in select) {
     delete select.employeeReimbursementPayments;
+  }
+  if (!caps.hasEmployeeReimbursements && "employeeReimbursements" in select) {
+    delete select.employeeReimbursements;
+  }
+  if (!caps.hasItemLevelApprovals && "expenseApprovalHistories" in select) {
+    delete select.expenseApprovalHistories;
   }
   return select;
 }
@@ -253,6 +327,18 @@ export function buildIouSettlementItemScalarSelect(
           personalMoneyAmount: true,
         }
       : {}),
+    ...(caps.hasItemLevelApprovals
+      ? {
+          approvalStatus: true,
+          approvedById: true,
+          approvedAt: true,
+          rejectedById: true,
+          rejectedAt: true,
+          decidedById: true,
+          decidedAt: true,
+          approverComment: true,
+        }
+      : {}),
   };
 }
 
@@ -260,10 +346,20 @@ export function buildIouSettlementItemSelect(
   caps: DbSchemaCapabilities,
   relations?: Record<string, any>
 ): Record<string, any> {
-  return {
+  const select: Record<string, any> = {
     ...buildIouSettlementItemScalarSelect(caps),
     ...(relations || {}),
   };
+  if (!caps.hasItemLevelApprovals) {
+    delete select.approvedBy;
+    delete select.rejectedBy;
+    delete select.decidedBy;
+    delete select.approvalHistories;
+  }
+  if (!caps.hasEmployeeReimbursements && "employeeReimbursement" in select) {
+    delete select.employeeReimbursement;
+  }
+  return select;
 }
 
 export function sanitizeIouWriteData<T extends Record<string, any>>(
@@ -282,14 +378,20 @@ export function sanitizeSettlementWriteData<T extends Record<string, any>>(
   data: T,
   caps: DbSchemaCapabilities
 ): T {
-  if (caps.hasSettlementExt) return data;
   const copy = { ...data };
-  delete copy.companyAdvanceUtilized;
-  delete copy.employeePersonalContribution;
-  delete copy.unusedCompanyAdvance;
-  delete copy.reimbursementPaidAmount;
-  delete copy.employeeReimbursementPayable;
-  delete copy.reimbursementStatus;
+  if (!caps.hasSettlementExt) {
+    delete copy.companyAdvanceUtilized;
+    delete copy.employeePersonalContribution;
+    delete copy.unusedCompanyAdvance;
+    delete copy.reimbursementPaidAmount;
+    delete copy.employeeReimbursementPayable;
+    delete copy.reimbursementStatus;
+  }
+  if (!caps.hasItemLevelApprovals) {
+    delete copy.approvedExpenseAmount;
+    delete copy.rejectedExpenseAmount;
+    delete copy.pendingExpenseAmount;
+  }
   return copy;
 }
 
@@ -297,10 +399,21 @@ export function sanitizeIouItemWriteData<T extends Record<string, any>>(
   data: T,
   caps: DbSchemaCapabilities
 ): T {
-  if (caps.hasItemPaymentSource) return data;
   const copy = { ...data };
-  delete copy.paymentSource;
-  delete copy.companyAdvanceAmount;
-  delete copy.personalMoneyAmount;
+  if (!caps.hasItemPaymentSource) {
+    delete copy.paymentSource;
+    delete copy.companyAdvanceAmount;
+    delete copy.personalMoneyAmount;
+  }
+  if (!caps.hasItemLevelApprovals) {
+    delete copy.approvalStatus;
+    delete copy.approvedById;
+    delete copy.approvedAt;
+    delete copy.rejectedById;
+    delete copy.rejectedAt;
+    delete copy.decidedById;
+    delete copy.decidedAt;
+    delete copy.approverComment;
+  }
   return copy;
 }

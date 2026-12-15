@@ -57,6 +57,9 @@ export function StatusBadge({ status }: { status: JobStatus | InvoiceStatus | Ex
   if (norm === "approved") {
     return <Badge variant="success">Approved</Badge>;
   }
+  if (norm === "partially_approved" || norm === "partially approved") {
+    return <Badge variant="info">Partially Approved</Badge>;
+  }
   if (norm === "issued") {
     return <Badge variant="default">Issued</Badge>;
   }

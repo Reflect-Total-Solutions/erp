@@ -26,10 +26,12 @@ import {
   checkIouExpenseDuplicateRisks,
   generateNextSettlementNumberTx,
   recalculateIouFinancesTx,
+  resolveSettlementLineApprovedBaselinesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
 import { syncSettlementAdditionalApprovalsTx } from "@/lib/additional-approval-helpers";
 import { startApprovalWorkflowTx } from "@/lib/approval-engine";
+import { buildFullIouSettlementDetailSelect } from "@/lib/iou-settlement-item-approvals";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -161,6 +163,11 @@ export async function GET(req: NextRequest) {
               remainingBalance: true,
               reimbursementDue: true,
               status: true,
+              reimbursements: {
+                where: { status: "PAID" },
+                orderBy: { createdAt: "asc" },
+                select: { id: true, settlementId: true, status: true, amount: true },
+              },
             },
           },
           job: {
@@ -195,7 +202,11 @@ export async function GET(req: NextRequest) {
       (db.iouSettlement as any).count({ where }),
       (db.iouSettlement as any).findMany({
         where: { deletedAt: null, ...(visWhere.OR ? { OR: visWhere.OR } : {}) },
-        select: { status: true, totalExpenseAmount: true },
+        select: {
+          status: true,
+          totalExpenseAmount: true,
+          ...(caps.hasItemLevelApprovals ? { approvedExpenseAmount: true } : {}),
+        },
       }),
     ]);
 
@@ -266,9 +277,15 @@ export async function GET(req: NextRequest) {
         submittedCount++;
         submittedExpenseDec = submittedExpenseDec.plus(roundFinancial(s.totalExpenseAmount, 2));
       }
-      if (st === "APPROVED") {
+      if (st === "APPROVED" || st === "PARTIALLY_APPROVED") {
         approvedCount++;
-        approvedExpenseDec = approvedExpenseDec.plus(roundFinancial(s.totalExpenseAmount, 2));
+        const addAmt =
+          st === "PARTIALLY_APPROVED"
+            ? s.approvedExpenseAmount ?? s.totalExpenseAmount
+            : s.approvedExpenseAmount && Number(s.approvedExpenseAmount) > 0
+            ? s.approvedExpenseAmount
+            : s.totalExpenseAmount;
+        approvedExpenseDec = approvedExpenseDec.plus(roundFinancial(addAmt, 2));
       }
     }
 
@@ -570,6 +587,41 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const resolvedBaselines = await resolveSettlementLineApprovedBaselinesTx(db, {
+      iouId: iou.id,
+      items: normalizedItems.map((it) => ({
+        jobCostItemId: it.jobCostItemId,
+        isUnbudgeted: it.isUnbudgeted,
+        amount: it.amountNum,
+        paymentSource: it.paymentSource,
+        companyAdvanceAmount: Number(it.companyAdvanceAmountStr),
+        personalMoneyAmount: Number(it.personalMoneyAmountStr),
+      })),
+    });
+    for (let idx = 0; idx < normalizedItems.length; idx++) {
+      const b = resolvedBaselines.lines[idx];
+      if (!b) continue;
+      normalizedItems[idx].paymentSource = b.paymentSource;
+      normalizedItems[idx].companyAdvanceAmountStr = roundFinancial(b.companyAdvanceAmount, 2).toFixed(2);
+      normalizedItems[idx].personalMoneyAmountStr = roundFinancial(b.personalMoneyAmount, 2).toFixed(2);
+      if (b.personalMoneyAmount > 0) {
+        const canRecordPersonal = await checkSessionPermission(
+          session,
+          "iouSettlements",
+          "recordPersonalContribution"
+        );
+        if (!canRecordPersonal) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Forbidden: You do not have permission to record Employee Personal Contributions.`,
+            },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
     const dupResult = await checkIouExpenseDuplicateRisks({
       jobId: iou.jobId,
       items: normalizedItems.map((it) => ({
@@ -688,6 +740,9 @@ export async function POST(req: NextRequest) {
             settlementDate: settleDateObj,
             status: targetStatus,
             totalExpenseAmount: totalExpenseFixed,
+            approvedExpenseAmount: "0.00",
+            rejectedExpenseAmount: "0.00",
+            pendingExpenseAmount: totalExpenseFixed,
             companyAdvanceUtilized: initialReimbSummary.companyAdvanceUtilized.toFixed(2),
             employeePersonalContribution: initialReimbSummary.employeePersonalContribution.toFixed(2),
             unusedCompanyAdvance: initialReimbSummary.unusedCompanyAdvance.toFixed(2),
@@ -863,39 +918,7 @@ export async function POST(req: NextRequest) {
 
     const fullCreated = await (db.iouSettlement as any).findUnique({
       where: { id: createdSettlementId },
-      select: buildIouSettlementSelect(caps, {
-        iou: {
-          select: {
-            id: true,
-            iouNumber: true,
-            amountRequested: true,
-            amountApproved: true,
-            amountIssued: true,
-            remainingBalance: true,
-          },
-        },
-        job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-        employee: { select: { id: true, name: true, email: true } },
-        items: {
-          orderBy: { rowNumber: "asc" },
-          select: buildIouSettlementItemSelect(caps, {
-            attachments: { where: { deletedAt: null } },
-          }),
-        },
-        attachments: { where: { deletedAt: null } },
-        ...(caps.hasEmployeeReimbursementPayments
-          ? {
-              employeeReimbursementPayments: {
-                orderBy: { paymentDate: "desc" },
-                include: {
-                  employee: { select: { id: true, name: true, email: true } },
-                  createdBy: { select: { id: true, name: true } },
-                  reversedBy: { select: { id: true, name: true } },
-                },
-              },
-            }
-          : {}),
-      }),
+      select: buildFullIouSettlementDetailSelect(caps),
     });
 
     await logAuditEvent({

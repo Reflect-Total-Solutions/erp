@@ -324,6 +324,7 @@ export function IouSettlementsListView({
               { value: "DRAFT", label: "Draft" },
               { value: "SUBMITTED", label: "Submitted" },
               { value: "APPROVED", label: "Approved" },
+              { value: "PARTIALLY_APPROVED", label: "Partially Approved" },
               { value: "REJECTED", label: "Rejected" },
               { value: "CANCELLED", label: "Cancelled" },
             ]}
@@ -442,6 +443,11 @@ export function IouSettlementsListView({
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                       {formatCurrency(s.totalExpenseAmount)}
+                      {String(s.status).toUpperCase() === "PARTIALLY_APPROVED" && (
+                        <div className="text-[10px] font-semibold text-emerald-700">
+                          Appr: {formatCurrency(s.approvedExpenseAmount ?? 0)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-indigo-700 whitespace-nowrap">
                       {formatCurrency(s.amountReturnedOnIou || 0)}

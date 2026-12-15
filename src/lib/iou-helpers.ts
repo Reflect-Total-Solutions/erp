@@ -5,13 +5,18 @@ import {
   buildIouSelect,
   buildIouSettlementItemSelect,
   buildIouSettlementSelect,
+  type DbSchemaCapabilities,
   getDbSchemaCapabilities,
+  sanitizeIouItemWriteData,
   sanitizeIouWriteData,
   sanitizeSettlementWriteData,
 } from "@/lib/db-schema-compat";
 import { Decimal, roundFinancial, toDecimal } from "@/lib/financial";
 import {
+  allocateIouDirectReimbursementsAcrossSettlements,
+  computeComponentAutoReimbursement,
   computeIouFinancialSummary,
+  computeSettlementItemApprovalSummary,
   computeSettlementReimbursementSummary,
   IouFinancialSummary,
 } from "@/lib/iou-calculations";
@@ -38,6 +43,7 @@ async function generateNextSequenceNumberTx(
     | "iouSettlement"
     | "iouReturn"
     | "iouReimbursement"
+    | "employeeReimbursement"
     | "employeeReimbursementPayment",
   fieldName: string
 ): Promise<string> {
@@ -88,6 +94,12 @@ export async function generateNextReturnNumberTx(tx: Prisma.TransactionClient | 
 
 export async function generateNextReimbursementNumberTx(tx: Prisma.TransactionClient | any) {
   return generateNextSequenceNumberTx(tx, "RMB", "iouReimbursement", "reimbursementNumber");
+}
+
+export async function generateNextEmployeeReimbursementNumberTx(
+  tx: Prisma.TransactionClient | any
+) {
+  return generateNextSequenceNumberTx(tx, "ERB", "employeeReimbursement", "reimbursementNumber");
 }
 
 export async function generateNextEmployeeReimbursementPaymentNumberTx(
@@ -200,6 +212,7 @@ export async function recalculateIouFinancesTx(
     select: buildIouSelect(caps, {
       settlements: {
         where: { deletedAt: null },
+        orderBy: { createdAt: "asc" },
         select: buildIouSettlementSelect(caps, {
           items: {
             where: { status: "ACTIVE" },
@@ -208,7 +221,25 @@ export async function recalculateIouFinancesTx(
           ...(caps.hasEmployeeReimbursementPayments
             ? {
                 employeeReimbursementPayments: {
-                  select: { id: true, status: true, amount: true },
+                  select: {
+                    id: true,
+                    employeeReimbursementId: true,
+                    status: true,
+                    amount: true,
+                    createdAt: true,
+                  },
+                },
+              }
+            : {}),
+          ...(caps.hasEmployeeReimbursements
+            ? {
+                employeeReimbursements: {
+                  orderBy: { createdAt: "asc" },
+                  select: {
+                    id: true,
+                    reimbursementAmount: true,
+                    createdAt: true,
+                  },
                 },
               }
             : {}),
@@ -220,7 +251,8 @@ export async function recalculateIouFinancesTx(
       },
       reimbursements: {
         where: { status: "PAID" },
-        select: { id: true, status: true, amount: true },
+        orderBy: { createdAt: "asc" },
+        select: { id: true, settlementId: true, status: true, amount: true },
       },
       ...(caps.hasEmployeeReimbursementPayments
         ? {
@@ -237,19 +269,33 @@ export async function recalculateIouFinancesTx(
     throw new Error(`IOU "${iouId}" not found.`);
   }
 
+  // Distribute PAID direct IOU reimbursements across approved settlements so both channels stay in sync
+  const directCreditsBySettlementId = allocateIouDirectReimbursementsAcrossSettlements({
+    iouAmountIssued: iou.amountIssued,
+    settlements: iou.settlements || [],
+    reimbursements: iou.reimbursements || [],
+  });
+
   // Synchronize settlement-level personal money & reimbursement status fields inside tx
   for (const s of iou.settlements || []) {
+    const stUpper = String(s.status || "").toUpperCase();
+    const isApprovedSettlement = stUpper === "APPROVED" || stUpper === "PARTIALLY_APPROVED";
+    const directCreds = directCreditsBySettlementId.get(s.id) || [];
     const sSummary = computeSettlementReimbursementSummary({
       iouAmountIssued: iou.amountIssued,
+      settlementStatus: s.status,
       items: s.items || [],
       employeeReimbursementPayments: s.employeeReimbursementPayments || [],
+      directReimbursementCredits: directCreds,
     });
-    const isApprovedSettlement = String(s.status || "").toUpperCase() === "APPROVED";
     await (tx.iouSettlement as any).update({
       where: { id: s.id },
       data: sanitizeSettlementWriteData(
         {
           totalExpenseAmount: sSummary.totalExpenseAmount.toFixed(2),
+          approvedExpenseAmount: sSummary.approvedExpenseAmount.toFixed(2),
+          rejectedExpenseAmount: sSummary.rejectedExpenseAmount.toFixed(2),
+          pendingExpenseAmount: sSummary.pendingExpenseAmount.toFixed(2),
           companyAdvanceUtilized: sSummary.companyAdvanceUtilized.toFixed(2),
           employeePersonalContribution: sSummary.employeePersonalContribution.toFixed(2),
           unusedCompanyAdvance: sSummary.unusedCompanyAdvance.toFixed(2),
@@ -263,6 +309,24 @@ export async function recalculateIouFinancesTx(
       ),
       select: { id: true },
     });
+
+    if (
+      caps.hasEmployeeReimbursements &&
+      Array.isArray(s.employeeReimbursements) &&
+      s.employeeReimbursements.length > 0
+    ) {
+      const directCreditsAsPayments = directCreds.map((c, idx) => ({
+        id: `direct-rmb-${s.id}-${idx}`,
+        employeeReimbursementId: null,
+        status: "ACTIVE",
+        amount: c.amount,
+      }));
+      await syncEmployeeReimbursementBalancesTx(
+        tx,
+        s.employeeReimbursements,
+        [...(s.employeeReimbursementPayments || []), ...directCreditsAsPayments]
+      );
+    }
   }
 
   const summary = computeIouFinancialSummary({
@@ -311,6 +375,735 @@ export async function recalculateIouFinancesTx(
 }
 
 /**
+ * Synchronizes `paidAmount`, `outstandingBalance`, and `paymentStatus` across all
+ * `EmployeeReimbursement` rows of a settlement from active `EmployeeReimbursementPayment`s.
+ */
+export async function syncEmployeeReimbursementBalancesTx(
+  tx: Prisma.TransactionClient | any,
+  reimbursements: Array<{ id: string; reimbursementAmount: any }>,
+  payments: Array<{
+    id: string;
+    employeeReimbursementId?: string | null;
+    status: string;
+    amount: any;
+  }>
+): Promise<void> {
+  if (!reimbursements.length || !tx?.employeeReimbursement) return;
+
+  const activePayments = payments.filter((p) => String(p.status).toUpperCase() === "ACTIVE");
+  const paidByErId = new Map<string, Decimal>();
+  let unlinkedPaidDec = new Decimal(0);
+
+  for (const p of activePayments) {
+    const amt = roundFinancial(p.amount || 0, 2);
+    if (amt.lte(0)) continue;
+    if (p.employeeReimbursementId) {
+      paidByErId.set(
+        p.employeeReimbursementId,
+        roundFinancial((paidByErId.get(p.employeeReimbursementId) || new Decimal(0)).plus(amt), 2)
+      );
+    } else {
+      unlinkedPaidDec = roundFinancial(unlinkedPaidDec.plus(amt), 2);
+    }
+  }
+
+  for (const er of reimbursements) {
+    const targetDec = Decimal.max(0, roundFinancial(er.reimbursementAmount || 0, 2));
+    const directPaid = paidByErId.get(er.id) || new Decimal(0);
+    const remainingCapacity = Decimal.max(0, roundFinancial(targetDec.minus(directPaid), 2));
+    const absorbedUnlinked = Decimal.min(remainingCapacity, unlinkedPaidDec);
+    unlinkedPaidDec = roundFinancial(unlinkedPaidDec.minus(absorbedUnlinked), 2);
+
+    const paidDec = Decimal.min(targetDec, roundFinancial(directPaid.plus(absorbedUnlinked), 2));
+    const outstandingDec = Decimal.max(0, roundFinancial(targetDec.minus(paidDec), 2));
+
+    let paymentStatus: "NONE" | "PENDING" | "PARTIALLY_PAID" | "PAID" = "NONE";
+    if (targetDec.gt(0)) {
+      if (outstandingDec.lte(0)) {
+        paymentStatus = "PAID";
+      } else if (paidDec.gt(0)) {
+        paymentStatus = "PARTIALLY_PAID";
+      } else {
+        paymentStatus = "PENDING";
+      }
+    }
+
+    await (tx.employeeReimbursement as any).update({
+      where: { id: er.id },
+      data: {
+        paidAmount: paidDec.toFixed(2),
+        outstandingBalance: outstandingDec.toFixed(2),
+        paymentStatus,
+      },
+      select: { id: true },
+    });
+  }
+}
+
+export interface ResolvedSettlementLineBaseline {
+  iouRequestedComponentId: string | null;
+  hasComponentAllocation: boolean;
+  originalComponentAmount: number;
+  requestedIouAmount: number;
+  approvedIouAmount: number;
+  remainingApprovedIouAmount: number;
+  actualFundIssued: number;
+  remainingFundIssuedAmount: number;
+  paymentSource: "COMPANY_ADVANCE" | "EMPLOYEE_PERSONAL" | "SPLIT";
+  companyAdvanceAmount: number;
+  personalMoneyAmount: number;
+}
+
+/**
+ * Resolves the authoritative Actual Fund Issued allocated to each requested component of an IOU:
+ * - Uses persisted `rc.issuedAmount` when present and > 0 across components.
+ * - Otherwise derives cleanly from `iou.amountIssued` (100% for single-component IOUs,
+ *   or proportional by approvedAmount / requestedAmount for multi-component IOUs).
+ */
+export function resolveIouComponentIssuedMap(iou: {
+  amountIssued?: any;
+  requestedComponents?: Array<any>;
+}): Map<string, Decimal> {
+  const result = new Map<string, Decimal>();
+  const comps = iou?.requestedComponents || [];
+  if (comps.length === 0) return result;
+
+  const explicitTotal = comps.reduce(
+    (s: Decimal, rc: any) => s.plus(Decimal.max(0, roundFinancial(rc.issuedAmount || 0, 2))),
+    new Decimal(0)
+  );
+  if (explicitTotal.gt(0)) {
+    for (const rc of comps) {
+      if (rc.jobCostItemId) {
+        result.set(rc.jobCostItemId, Decimal.max(0, roundFinancial(rc.issuedAmount || 0, 2)));
+      }
+    }
+    return result;
+  }
+
+  const totalIssuedDec = Decimal.max(0, roundFinancial(iou?.amountIssued || 0, 2));
+  if (totalIssuedDec.lte(0)) {
+    for (const rc of comps) {
+      if (rc.jobCostItemId) result.set(rc.jobCostItemId, new Decimal(0));
+    }
+    return result;
+  }
+
+  if (comps.length === 1 && comps[0].jobCostItemId) {
+    result.set(comps[0].jobCostItemId, totalIssuedDec);
+    return result;
+  }
+
+  const weightSum = comps.reduce(
+    (s: Decimal, rc: any) =>
+      s.plus(
+        Decimal.max(
+          0,
+          roundFinancial(
+            Number(rc.approvedAmount || 0) > 0
+              ? rc.approvedAmount
+              : Number(rc.requestedAmount || 0) > 0
+              ? rc.requestedAmount
+              : 0,
+            2
+          )
+        )
+      ),
+    new Decimal(0)
+  );
+
+  let allocated = new Decimal(0);
+  for (let i = 0; i < comps.length; i++) {
+    const rc = comps[i];
+    if (!rc.jobCostItemId) continue;
+    let part: Decimal;
+    if (i === comps.length - 1) {
+      part = roundFinancial(Decimal.max(0, totalIssuedDec.minus(allocated)), 2);
+    } else if (weightSum.gt(0)) {
+      const w = Decimal.max(
+        0,
+        roundFinancial(
+          Number(rc.approvedAmount || 0) > 0 ? rc.approvedAmount : rc.requestedAmount || 0,
+          2
+        )
+      );
+      part = roundFinancial(totalIssuedDec.mul(w.div(weightSum)), 2);
+      allocated = allocated.plus(part);
+    } else {
+      part = roundFinancial(totalIssuedDec.div(comps.length), 2);
+      allocated = allocated.plus(part);
+    }
+    result.set(rc.jobCostItemId, part);
+  }
+  return result;
+}
+
+/**
+ * Computes per-line component baselines (`Original Component Amount`, `Requested IOU Amount`,
+ * `Approved IOU Amount`, `Actual Fund Issued`) and auto-derived
+ * `Employee Reimbursement = max(0, Actual Settlement Expense - Actual Fund Issued)`
+ * cleanly inside a transaction without relying on client-supplied reimbursement figures.
+ */
+export async function resolveSettlementLineApprovedBaselinesTx(
+  tx: Prisma.TransactionClient | any,
+  {
+    iouId,
+    excludeSettlementId,
+    items,
+  }: {
+    iouId: string;
+    excludeSettlementId?: string | null;
+    items: Array<{
+      jobCostItemId?: string | null;
+      isUnbudgeted?: boolean;
+      amount: number;
+      paymentSource?: string | null;
+      companyAdvanceAmount?: number | null;
+      personalMoneyAmount?: number | null;
+    }>;
+  }
+): Promise<{
+  advanceOverrideActive: boolean;
+  lines: ResolvedSettlementLineBaseline[];
+}> {
+  const caps = await getDbSchemaCapabilities(tx);
+  const iou = await (tx.iou as any).findUnique({
+    where: { id: iouId },
+    select: {
+      id: true,
+      amountRequested: true,
+      amountApproved: true,
+      amountIssued: true,
+      requestedComponents: {
+        orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
+        include: {
+          jobCostItem: { select: { id: true, totalCost: true } },
+        },
+      },
+      settlements: {
+        where: {
+          deletedAt: null,
+          status: caps.hasItemLevelApprovals
+            ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+            : "APPROVED",
+          ...(excludeSettlementId ? { id: { not: excludeSettlementId } } : {}),
+        },
+        select: {
+          id: true,
+          items: {
+            where: {
+              status: "ACTIVE",
+              ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
+            },
+            select: { jobCostItemId: true, isUnbudgeted: true, amount: true, companyAdvanceAmount: true },
+          },
+        },
+      },
+    },
+  });
+
+  if (!iou) {
+    throw Object.assign(new Error("Related IOU not found."), { status: 404 });
+  }
+
+  const priorApprovedSpentByCostItem = new Map<string, Decimal>();
+  let priorUnbudgetedAdvanceUsedDec = new Decimal(0);
+  for (const s of iou.settlements || []) {
+    for (const it of s.items || []) {
+      if (it.jobCostItemId && !it.isUnbudgeted) {
+        const prev = priorApprovedSpentByCostItem.get(it.jobCostItemId) || new Decimal(0);
+        priorApprovedSpentByCostItem.set(
+          it.jobCostItemId,
+          roundFinancial(prev.plus(toDecimal(it.amount)), 2)
+        );
+      } else {
+        priorUnbudgetedAdvanceUsedDec = roundFinancial(
+          priorUnbudgetedAdvanceUsedDec.plus(
+            toDecimal(it.companyAdvanceAmount ?? it.amount ?? 0)
+          ),
+          2
+        );
+      }
+    }
+  }
+
+  const reqCompByCostItem = new Map<string, any>();
+  for (const rc of iou.requestedComponents || []) {
+    if (rc.jobCostItemId) {
+      reqCompByCostItem.set(rc.jobCostItemId, rc);
+    }
+  }
+
+  const issuedMapByCostItem = resolveIouComponentIssuedMap(iou);
+  const remainingApprovedByCostItem = new Map<string, Decimal>();
+  const remainingIssuedByCostItem = new Map<string, Decimal>();
+  let totalCompIssuedAllocated = new Decimal(0);
+
+  for (const [costItemId, rc] of reqCompByCostItem.entries()) {
+    const compApproved = Decimal.max(0, roundFinancial(rc.approvedAmount || 0, 2));
+    const compIssued = issuedMapByCostItem.get(costItemId) || new Decimal(0);
+    totalCompIssuedAllocated = roundFinancial(totalCompIssuedAllocated.plus(compIssued), 2);
+    const priorSpent = priorApprovedSpentByCostItem.get(costItemId) || new Decimal(0);
+
+    remainingApprovedByCostItem.set(
+      costItemId,
+      Decimal.max(0, roundFinancial(compApproved.minus(priorSpent), 2))
+    );
+    remainingIssuedByCostItem.set(
+      costItemId,
+      Decimal.max(0, roundFinancial(compIssued.minus(priorSpent), 2))
+    );
+  }
+
+  const issuedDec = roundFinancial(iou.amountIssued || 0, 2);
+  const approvedDec = roundFinancial(iou.amountApproved || 0, 2);
+  const advanceOverrideActive = issuedDec.gt(approvedDec);
+
+  let remainingUnallocatedPoolDec = Decimal.max(
+    0,
+    roundFinancial(
+      issuedDec.minus(totalCompIssuedAllocated).minus(priorUnbudgetedAdvanceUsedDec),
+      2
+    )
+  );
+
+  // Fallback original estimate lookup for jobCostItemId if user settled a job item not originally listed in IouRequestedComponent
+  const itemIdsToFetch = Array.from(
+    new Set(
+      items
+        .map((it) => it.jobCostItemId)
+        .filter((cid): cid is string => Boolean(cid && !reqCompByCostItem.has(cid)))
+    )
+  );
+  const extraJobCostItems = itemIdsToFetch.length
+    ? await tx.jobCostItem.findMany({
+        where: { id: { in: itemIdsToFetch } },
+        select: { id: true, totalCost: true },
+      })
+    : [];
+  const extraCostById = new Map<string, number>();
+  for (const jci of extraJobCostItems) {
+    extraCostById.set(jci.id, roundFinancial(jci.totalCost || 0, 2).toNumber());
+  }
+
+  const lines: ResolvedSettlementLineBaseline[] = [];
+
+  for (const it of items) {
+    const costItemId = !it.isUnbudgeted ? it.jobCostItemId || null : null;
+    const rc = costItemId ? reqCompByCostItem.get(costItemId) : null;
+    const hasComponentAllocation = Boolean(rc);
+
+    const originalComponentAmount = rc
+      ? roundFinancial(rc.jobCostItem?.totalCost ?? rc.estimatedTotalCost ?? 0, 2).toNumber()
+      : costItemId && extraCostById.has(costItemId)
+      ? extraCostById.get(costItemId)!
+      : 0;
+    const requestedIouAmount = rc ? roundFinancial(rc.requestedAmount || 0, 2).toNumber() : 0;
+    const compApprovedTotal = rc ? roundFinancial(rc.approvedAmount || 0, 2).toNumber() : 0;
+    const compIssuedTotal = rc
+      ? (issuedMapByCostItem.get(costItemId!) || new Decimal(0)).toNumber()
+      : remainingUnallocatedPoolDec.toNumber();
+
+    let remainingApproved = 0;
+    let remainingFundIssued = 0;
+
+    if (rc && costItemId) {
+      const remAppDec = remainingApprovedByCostItem.get(costItemId) || new Decimal(0);
+      const remIssDec = remainingIssuedByCostItem.get(costItemId) || new Decimal(0);
+      remainingApproved = remAppDec.toNumber();
+      remainingFundIssued = remIssDec.toNumber();
+
+      // Consume balances across multiple settlement lines sharing the same component
+      const amtDec = roundFinancial(it.amount || 0, 2);
+      remainingApprovedByCostItem.set(
+        costItemId,
+        Decimal.max(0, roundFinancial(remAppDec.minus(amtDec), 2))
+      );
+      remainingIssuedByCostItem.set(
+        costItemId,
+        Decimal.max(0, roundFinancial(remIssDec.minus(amtDec), 2))
+      );
+    } else {
+      remainingFundIssued = remainingUnallocatedPoolDec.toNumber();
+      const amtDec = roundFinancial(it.amount || 0, 2);
+      remainingUnallocatedPoolDec = Decimal.max(
+        0,
+        roundFinancial(remainingUnallocatedPoolDec.minus(amtDec), 2)
+      );
+    }
+
+    const computed = computeComponentAutoReimbursement({
+      fundIssuedAmount: remainingFundIssued,
+      approvedIouAmount: remainingApproved,
+      actualExpenseAmount: it.amount,
+      hasComponentAllocation: hasComponentAllocation || remainingFundIssued > 0 || issuedDec.gt(0),
+      advanceOverrideActive,
+      explicitPaymentSource: it.paymentSource,
+      explicitCompanyAdvance: it.companyAdvanceAmount,
+      explicitPersonalMoney: it.personalMoneyAmount,
+    });
+
+    lines.push({
+      iouRequestedComponentId: rc?.id || null,
+      hasComponentAllocation,
+      originalComponentAmount,
+      requestedIouAmount,
+      approvedIouAmount: compApprovedTotal,
+      remainingApprovedIouAmount: remainingApproved,
+      actualFundIssued: hasComponentAllocation ? compIssuedTotal : remainingFundIssued,
+      remainingFundIssuedAmount: remainingFundIssued,
+      paymentSource: computed.paymentSource,
+      companyAdvanceAmount: computed.companyAdvanceAmount,
+      personalMoneyAmount: computed.personalMoneyAmount,
+    });
+  }
+
+  return { advanceOverrideActive, lines };
+}
+
+/**
+ * Automatically creates / reconciles `EmployeeReimbursement` records ONLY AFTER an
+ * `IouSettlement` receives final `APPROVED` status.
+ * - Uses row-level PostgreSQL lock (`FOR UPDATE`) and `@unique settlementExpenseItemId`
+ *   for strict concurrency safety & idempotency (duplicate approvals create zero extras).
+ * - Automatically finalizes any still-`PENDING` overrun `AdditionalCostApproval` rows
+ *   upon final settlement approval while respecting explicit prior decisions.
+ * - Strictly creates NO positive records when Actual Expense <= Approved IOU Amount.
+ */
+export async function syncAutoEmployeeReimbursementsOnSettlementApprovalTx(
+  tx: Prisma.TransactionClient | any,
+  {
+    settlementId,
+    actorUserId,
+    approvalDate,
+  }: {
+    settlementId: string;
+    actorUserId?: string | null;
+    approvalDate?: Date;
+  }
+): Promise<{
+  createdCount: number;
+  createdIds: string[];
+  skipped: boolean;
+}> {
+  const caps = await getDbSchemaCapabilities(tx);
+  if (!caps.hasEmployeeReimbursements) {
+    return { createdCount: 0, createdIds: [], skipped: true };
+  }
+
+  await tx.$queryRaw`SELECT id FROM "iou_settlements" WHERE id = ${settlementId} FOR UPDATE`;
+
+  const settlement = await (tx.iouSettlement as any).findUnique({
+    where: { id: settlementId },
+    include: {
+      iou: {
+        select: {
+          id: true,
+          iouNumber: true,
+          amountRequested: true,
+          amountApproved: true,
+          amountIssued: true,
+          requestedComponents: {
+            include: {
+              jobCostItem: { select: { id: true, totalCost: true } },
+            },
+          },
+        },
+      },
+      job: { select: { id: true, jobCode: true, name: true } },
+      employee: { select: { id: true, name: true, email: true } },
+      items: {
+        where: { status: "ACTIVE" },
+        orderBy: { rowNumber: "asc" },
+        include: {
+          jobCostItem: { select: { id: true, totalCost: true } },
+        },
+      },
+      additionalApprovals: {
+        orderBy: { createdAt: "asc" },
+      },
+      employeeReimbursements: {
+        orderBy: { createdAt: "asc" },
+        include: {
+          payments: { select: { id: true, status: true, amount: true } },
+        },
+      },
+    },
+  });
+
+  const stUpper = String(settlement.status || "").toUpperCase();
+  if (
+    !settlement ||
+    settlement.deletedAt ||
+    (stUpper !== "APPROVED" && stUpper !== "PARTIALLY_APPROVED")
+  ) {
+    return { createdCount: 0, createdIds: [], skipped: true };
+  }
+
+  const effectiveApprovalDate = approvalDate || settlement.approvedAt || new Date();
+  const approvedItemIds = new Set<string>();
+  const rejectedItemIds = new Set<string>();
+  const approvedItemList: any[] = [];
+
+  for (const it of settlement.items || []) {
+    const itemAppSt = caps.hasItemLevelApprovals
+      ? String(it.approvalStatus || "PENDING").toUpperCase()
+      : "APPROVED";
+    if (itemAppSt === "APPROVED") {
+      approvedItemIds.add(it.id);
+      approvedItemList.push(it);
+    } else if (itemAppSt === "REJECTED") {
+      rejectedItemIds.add(it.id);
+    }
+  }
+
+  // Never keep unpaid reimbursements for REJECTED or PENDING expense items (preserve records with payments > 0)
+  for (const er of settlement.employeeReimbursements || []) {
+    if (
+      er.settlementExpenseItemId &&
+      !approvedItemIds.has(er.settlementExpenseItemId) &&
+      roundFinancial(er.paidAmount || 0, 2).lte(0)
+    ) {
+      await (tx.employeeReimbursement as any).delete({ where: { id: er.id } });
+    }
+  }
+
+  // Finalize still-PENDING overrun AdditionalCostApprovals consistently with item-level decisions
+  const pendingAddls = (settlement.additionalApprovals || []).filter(
+    (a: any) => String(a.status || "").toUpperCase() === "PENDING"
+  );
+  for (const addl of pendingAddls) {
+    const resolvedActorId = actorUserId || settlement.approvedById || null;
+    const isRejectedItem = Boolean(
+      addl.settlementExpenseItemId && rejectedItemIds.has(addl.settlementExpenseItemId)
+    );
+    if (addl.settlementExpenseItemId && !approvedItemIds.has(addl.settlementExpenseItemId) && !isRejectedItem) {
+      // Pending item (should not occur on finalized settlement, skip safely)
+      continue;
+    }
+    const newAddlStatus = isRejectedItem ? "REJECTED" : "APPROVED";
+    const noteText = isRejectedItem
+      ? "Automatically rejected because the underlying settlement expense item was rejected."
+      : "Automatically approved alongside final IOU Settlement approval.";
+
+    await (tx.additionalCostApproval as any).update({
+      where: { id: addl.id },
+      data: {
+        status: newAddlStatus,
+        approvedAdditionalAmount: isRejectedItem ? "0.00" : addl.additionalAmountRequested,
+        rejectedAdditionalAmount: isRejectedItem ? addl.additionalAmountRequested : "0.00",
+        ...(resolvedActorId ? { decidedBy: { connect: { id: resolvedActorId } } } : {}),
+        decidedAt: effectiveApprovalDate,
+        ...(isRejectedItem ? { rejectionReason: noteText } : {}),
+        decisionNotes: noteText,
+      },
+    });
+    if (tx.additionalCostApprovalHistory) {
+      await (tx.additionalCostApprovalHistory as any).create({
+        data: {
+          additionalCostApprovalId: addl.id,
+          userId: resolvedActorId,
+          action: isRejectedItem
+            ? "AUTO_REJECTED_ON_ITEM_REJECTION"
+            : "AUTO_APPROVED_ON_SETTLEMENT_APPROVAL",
+          previousStatus: addl.status,
+          newStatus: newAddlStatus,
+          approvedAmount: isRejectedItem ? "0.00" : addl.additionalAmountRequested,
+          rejectedAmount: isRejectedItem ? addl.additionalAmountRequested : "0.00",
+          notes: noteText,
+        },
+      });
+    }
+  }
+
+  const addlByItemId = new Map<string, any>();
+  for (const a of settlement.additionalApprovals || []) {
+    if (a.settlementExpenseItemId) {
+      addlByItemId.set(a.settlementExpenseItemId, a);
+    }
+  }
+
+  const baselines = await resolveSettlementLineApprovedBaselinesTx(tx, {
+    iouId: settlement.iouId,
+    excludeSettlementId: settlement.id,
+    items: approvedItemList.map((it: any) => ({
+      jobCostItemId: it.jobCostItemId,
+      isUnbudgeted: Boolean(it.isUnbudgeted),
+      amount: Number(it.amount || 0),
+      paymentSource: it.paymentSource,
+      companyAdvanceAmount:
+        it.companyAdvanceAmount != null ? Number(it.companyAdvanceAmount) : null,
+      personalMoneyAmount:
+        it.personalMoneyAmount != null ? Number(it.personalMoneyAmount) : null,
+    })),
+  });
+
+  const existingByItemId = new Map<string, any>();
+  for (const er of settlement.employeeReimbursements || []) {
+    if (er.settlementExpenseItemId) {
+      existingByItemId.set(er.settlementExpenseItemId, er);
+    }
+  }
+
+  const createdRecords: any[] = [];
+  const itemList = approvedItemList;
+
+  for (let i = 0; i < itemList.length; i++) {
+    const it = itemList[i];
+    const base = baselines.lines[i];
+    if (!base) continue;
+
+    // Never override an explicit REJECTED additional approval with extra reimbursement
+    const addl = addlByItemId.get(it.id);
+    if (addl && String(addl.status || "").toUpperCase() === "REJECTED") {
+      continue;
+    }
+
+    const reimbAmtDec = Decimal.max(0, roundFinancial(base.personalMoneyAmount || 0, 2));
+
+    // Synchronize expense item payment source amounts so DB items always stay consistent
+    await (tx.iouSettlementExpenseItem as any).update({
+      where: { id: it.id },
+      data: sanitizeIouItemWriteData(
+        {
+          paymentSource: base.paymentSource,
+          companyAdvanceAmount: roundFinancial(base.companyAdvanceAmount, 2).toFixed(2),
+          personalMoneyAmount: reimbAmtDec.toFixed(2),
+        },
+        caps
+      ),
+      select: { id: true },
+    });
+
+    const already = existingByItemId.get(it.id);
+    if (already) {
+      // Idempotent guard on repeated approvals; update values cleanly only if revised via re-approval with 0 payments
+      const alreadyPaid = roundFinancial(already.paidAmount || 0, 2);
+      if (alreadyPaid.lte(0)) {
+        if (reimbAmtDec.lte(0)) {
+          await (tx.employeeReimbursement as any).delete({ where: { id: already.id } });
+        } else {
+          const curDiff =
+            Math.abs(Number(already.actualSettlementExpense) - Number(it.amount || 0)) > 0.01 ||
+            Math.abs(Number(already.reimbursementAmount) - reimbAmtDec.toNumber()) > 0.01 ||
+            Math.abs(Number(already.actualFundIssued || 0) - base.remainingFundIssuedAmount) > 0.01;
+          if (curDiff) {
+            await (tx.employeeReimbursement as any).update({
+              where: { id: already.id },
+              data: {
+                ...(caps.hasReimbFundIssued
+                  ? {
+                      actualFundIssued: roundFinancial(base.remainingFundIssuedAmount, 2).toFixed(2),
+                      employeePersonalContribution: reimbAmtDec.toFixed(2),
+                    }
+                  : {}),
+                actualSettlementExpense: roundFinancial(it.amount || 0, 2).toFixed(2),
+                reimbursementAmount: reimbAmtDec.toFixed(2),
+                outstandingBalance: reimbAmtDec.toFixed(2),
+                settlementApprovalDate: effectiveApprovalDate,
+                updatedById: actorUserId || settlement.approvedById || null,
+              },
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (reimbAmtDec.lte(0)) {
+      // Scenarios B & C: Actual Expense <= Actual Fund Issued -> DO NOT create positive reimbursement
+      continue;
+    }
+
+    const reimbursementNumber = await generateNextEmployeeReimbursementNumberTx(tx);
+    const created = await (tx.employeeReimbursement as any).create({
+      data: {
+        reimbursementNumber,
+        settlementId: settlement.id,
+        settlementExpenseItemId: it.id,
+        iouId: settlement.iouId,
+        iouRequestedComponentId: base.iouRequestedComponentId,
+        jobId: settlement.jobId,
+        jobCostCategoryId: it.jobCostCategoryId || null,
+        jobCostItemId: it.jobCostItemId || null,
+        employeeId: settlement.employeeId,
+        componentName: it.componentName,
+        originalComponentAmount: roundFinancial(base.originalComponentAmount, 2).toFixed(2),
+        requestedIouAmount: roundFinancial(base.requestedIouAmount, 2).toFixed(2),
+        approvedIouAmount: roundFinancial(
+          base.hasComponentAllocation ? base.approvedIouAmount : base.remainingApprovedIouAmount,
+          2
+        ).toFixed(2),
+        ...(caps.hasReimbFundIssued
+          ? {
+              actualFundIssued: roundFinancial(base.remainingFundIssuedAmount, 2).toFixed(2),
+              employeePersonalContribution: reimbAmtDec.toFixed(2),
+            }
+          : {}),
+        actualSettlementExpense: roundFinancial(it.amount || 0, 2).toFixed(2),
+        reimbursementAmount: reimbAmtDec.toFixed(2),
+        paidAmount: "0.00",
+        outstandingBalance: reimbAmtDec.toFixed(2),
+        paymentStatus: "PENDING",
+        settlementApprovalDate: effectiveApprovalDate,
+        createdById: actorUserId || settlement.approvedById || null,
+        updatedById: actorUserId || settlement.approvedById || null,
+      },
+    });
+    createdRecords.push(created);
+  }
+
+  if (createdRecords.length > 0) {
+    const totalCreated = createdRecords.reduce(
+      (sum, rec) => roundFinancial(sum.plus(toDecimal(rec.reimbursementAmount)), 2),
+      new Decimal(0)
+    );
+    await (tx.iouSettlementAuditLog as any).create({
+      data: {
+        settlementId: settlement.id,
+        iouId: settlement.iouId,
+        userId: actorUserId || null,
+        action: "AUTO_EMPLOYEE_REIMBURSEMENT_CREATED",
+        reason: `Automatically generated ${createdRecords.length} Employee Reimbursement record(s) totaling LKR ${totalCreated.toFixed(
+          2
+        )} upon final settlement approval.`,
+        newData: {
+          reimbursementNumbers: createdRecords.map((c) => c.reimbursementNumber),
+          totalReimbursementAmount: totalCreated.toNumber(),
+        },
+      },
+    });
+
+    const financeIds = await getFinanceReimbursementUserIdsTx(tx);
+    await dispatchEmployeeReimbursementNotificationsTx(tx, {
+      userIds: [...financeIds, settlement.employeeId],
+      type: "EMPLOYEE_REIMBURSEMENT_CREATED",
+      title: `Employee Reimbursement Generated — ${settlement.settlementNumber}`,
+      message: `${
+        settlement.employee?.name || "Employee"
+      } has LKR ${totalCreated.toFixed(
+        2
+      )} approved employee reimbursement (${createdRecords
+        .map((c) => c.reimbursementNumber)
+        .join(", ")}) from ${settlement.settlementNumber}.`,
+      linkUrl: "/admin/employee-reimbursements",
+      dedupKeyPrefix: `erb:auto:${settlement.id}:${createdRecords.map((c) => c.id).join(",")}`,
+      metadata: {
+        settlementId: settlement.id,
+        settlementNumber: settlement.settlementNumber,
+        reimbursementIds: createdRecords.map((c) => c.id),
+      },
+    });
+  }
+
+  return {
+    createdCount: createdRecords.length,
+    createdIds: createdRecords.map((c) => c.id),
+    skipped: false,
+  };
+}
+
+/**
  * Loads a Job's original saved cost categories & items together with BOTH:
  * - Active Supplier Invoice amounts linked to each JobCostItem
  * - Approved IOU Settlement amounts linked to each JobCostItem
@@ -356,6 +1149,7 @@ export async function getJobCostItemsWithSettlementStatus(
 
   if (!job || job.deletedAt) return null;
 
+  const caps = await getDbSchemaCapabilities(db);
   const [invItems, iouItems] = await Promise.all([
     (db.supplierInvoiceItem as any).findMany({
       where: {
@@ -376,9 +1170,12 @@ export async function getJobCostItemsWithSettlementStatus(
         jobId,
         jobCostItemId: { not: null },
         status: "ACTIVE",
+        ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
         settlement: {
           deletedAt: null,
-          status: "APPROVED",
+          status: caps.hasItemLevelApprovals
+            ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+            : "APPROVED",
           ...(excludeSettlementId ? { id: { not: excludeSettlementId } } : {}),
         },
       },
@@ -1007,58 +1804,298 @@ export async function syncIouRequestedComponentsTx(
   }
 }
 
+export function buildIouEmployeeReimbursementPaymentsRelation(caps: DbSchemaCapabilities) {
+  if (!caps.hasEmployeeReimbursementPayments) return {};
+  return {
+    employeeReimbursementPayments: {
+      orderBy: [{ paymentDate: "desc" as const }, { createdAt: "desc" as const }],
+      include: {
+        employee: { select: { id: true, name: true, email: true } },
+        createdBy: { select: { id: true, name: true } },
+        reversedBy: { select: { id: true, name: true } },
+        ...(caps.hasEmployeeReimbursements
+          ? {
+              employeeReimbursement: {
+                select: { id: true, reimbursementNumber: true, componentName: true },
+              },
+            }
+          : {}),
+        settlement: { select: { id: true, settlementNumber: true } },
+      },
+    },
+  };
+}
+
+function mapEmployeeReimbursementPaymentItem(
+  p: any,
+  ctx?: {
+    reimbursementNumber?: string | null;
+    settlementNumber?: string | null;
+    iouNumber?: string | null;
+    jobCode?: string | null;
+    jobName?: string | null;
+    fallbackEmployee?: any;
+  }
+) {
+  const emp = p.employee || ctx?.fallbackEmployee;
+  return {
+    id: p.id,
+    paymentNumber: p.paymentNumber,
+    employeeReimbursementId: p.employeeReimbursementId || null,
+    reimbursementNumber:
+      p.employeeReimbursement?.reimbursementNumber || ctx?.reimbursementNumber || null,
+    settlementId: p.settlementId,
+    settlementNumber: p.settlement?.settlementNumber || ctx?.settlementNumber || null,
+    iouId: p.iouId,
+    iouNumber: p.iou?.iouNumber || ctx?.iouNumber || null,
+    jobId: p.jobId,
+    jobCode: p.job?.jobCode || ctx?.jobCode || null,
+    jobName: p.job?.name || ctx?.jobName || null,
+    employeeId: p.employeeId,
+    employeeCode: resolveEmployeeCode(emp),
+    employeeName: emp?.name || null,
+    employeeEmail: emp?.email || null,
+    paymentDate: toDateKey(p.paymentDate) || "",
+    amount: Number(p.amount || 0),
+    paymentMethod: p.paymentMethod,
+    referenceNumber: p.referenceNumber || null,
+    notes: p.notes || null,
+    hasAttachment: Boolean(p.attachmentStoragePath),
+    attachmentName: p.attachmentOriginalName || p.attachmentName || null,
+    attachmentUrl: p.attachmentStoragePath
+      ? `/api/employee-reimbursements/payments/${p.id}/receipt`
+      : null,
+    attachmentSize: p.attachmentSize || null,
+    attachmentMimeType: p.attachmentMimeType || null,
+    status: p.status,
+    reversedAt: p.reversedAt ? new Date(p.reversedAt).toISOString() : null,
+    reversedByName: p.reversedBy?.name || null,
+    reversalReason: p.reversalReason || null,
+    createdByName: p.createdBy?.name || null,
+    createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : "",
+  };
+}
+
 // ─── Serializers ──────────────────────────────────────────────────────────────
 
-export function serializeIouSettlement(s: any) {
-  const items = (s.items || []).map((it: any) => ({
-    id: it.id,
-    settlementId: it.settlementId,
-    jobId: it.jobId,
-    rowNumber: it.rowNumber,
-    expenseDate: toDateKey(it.expenseDate) || "",
-    isUnbudgeted: Boolean(it.isUnbudgeted),
-    jobCostCategoryId: it.jobCostCategoryId || null,
-    jobCostCategoryName: it.jobCostCategoryName || null,
-    jobCostItemId: it.jobCostItemId || null,
-    componentName: it.componentName,
-    expenseClassification: it.expenseClassification || null,
-    description: it.description,
-    vendorName: it.vendorName || null,
-    receiptNumber: it.receiptNumber || null,
-    quantity: it.quantity != null ? Number(it.quantity) : null,
-    unit: it.unit || null,
-    unitPrice: it.unitPrice != null ? Number(it.unitPrice) : null,
-    amount: Number(it.amount || 0),
-    paymentSource: it.paymentSource || "COMPANY_ADVANCE",
-    companyAdvanceAmount: Number(it.companyAdvanceAmount ?? it.amount ?? 0),
-    personalMoneyAmount: Number(it.personalMoneyAmount ?? 0),
-    notes: it.notes || null,
-    status: it.status,
-    cancellationReason: it.cancellationReason || null,
-    attachments: (it.attachments || [])
-      .filter((a: any) => !a.deletedAt)
-      .map((a: any) => ({
-        id: a.id,
-        settlementId: a.settlementId,
-        expenseItemId: a.expenseItemId || null,
-        iouId: a.iouId || null,
-        jobId: a.jobId || null,
-        scope: a.scope,
-        fileName: a.fileName,
-        originalFileName: a.originalFileName || a.fileName,
-        storedFileName: a.storedFileName || null,
-        bucketName: a.bucketName,
-        storagePath: a.storagePath,
-        fileSize: a.fileSize,
-        fileType: a.fileType || null,
-        mimeType: a.mimeType,
-        fileUrl: `/api/iou-settlements/attachments/${a.id}`,
-        uploadedById: a.uploadedById || null,
-        uploadedByName: a.uploadedBy?.name || null,
-        createdAt: a.createdAt ? new Date(a.createdAt).toISOString() : "",
-      })),
-    createdAt: it.createdAt ? new Date(it.createdAt).toISOString() : "",
+export function serializeEmployeeReimbursement(er: any) {
+  const empPayments = (er.payments || []).map((p: any) => ({
+    id: p.id,
+    paymentNumber: p.paymentNumber,
+    employeeReimbursementId: p.employeeReimbursementId || er.id,
+    reimbursementNumber: er.reimbursementNumber || null,
+    settlementId: p.settlementId || er.settlementId,
+    settlementNumber: er.settlement?.settlementNumber || null,
+    iouId: p.iouId || er.iouId,
+    iouNumber: er.iou?.iouNumber || null,
+    jobId: p.jobId || er.jobId,
+    jobCode: er.job?.jobCode || null,
+    jobName: er.job?.name || null,
+    employeeId: p.employeeId || er.employeeId,
+    employeeCode: resolveEmployeeCode(p.employee || er.employee),
+    employeeName: p.employee?.name || er.employee?.name || null,
+    employeeEmail: p.employee?.email || er.employee?.email || null,
+    paymentDate: toDateKey(p.paymentDate) || "",
+    amount: Number(p.amount || 0),
+    paymentMethod: p.paymentMethod,
+    referenceNumber: p.referenceNumber || null,
+    notes: p.notes || null,
+    hasAttachment: Boolean(p.attachmentStoragePath),
+    attachmentName: p.attachmentOriginalName || p.attachmentName || null,
+    attachmentUrl: p.attachmentStoragePath
+      ? `/api/employee-reimbursements/payments/${p.id}/receipt`
+      : null,
+    attachmentSize: p.attachmentSize || null,
+    attachmentMimeType: p.attachmentMimeType || null,
+    status: p.status,
+    reversedAt: p.reversedAt ? new Date(p.reversedAt).toISOString() : null,
+    reversedByName: p.reversedBy?.name || null,
+    reversalReason: p.reversalReason || null,
+    createdByName: p.createdBy?.name || null,
+    createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : "",
   }));
+
+  return {
+    id: er.id,
+    reimbursementNumber: er.reimbursementNumber,
+    settlementId: er.settlementId,
+    settlementNumber: er.settlement?.settlementNumber || null,
+    settlementExpenseItemId: er.settlementExpenseItemId || null,
+    iouId: er.iouId,
+    iouNumber: er.iou?.iouNumber || null,
+    iouRequestedComponentId: er.iouRequestedComponentId || null,
+    jobId: er.jobId,
+    jobCode: er.job?.jobCode || "NO-CODE",
+    jobName: er.job?.name || "",
+    clientName: er.job?.clientName || null,
+    jobCostCategoryId: er.jobCostCategoryId || null,
+    jobCostCategoryName: er.jobCostCategory?.name || null,
+    jobCostItemId: er.jobCostItemId || null,
+    componentName: er.componentName,
+    employeeId: er.employeeId,
+    employeeCode: resolveEmployeeCode(er.employee),
+    employeeName: er.employee?.name || "Employee",
+    employeeEmail: er.employee?.email || null,
+    originalComponentAmount: Number(er.originalComponentAmount || 0),
+    requestedIouAmount: Number(er.requestedIouAmount || 0),
+    approvedIouAmount: Number(er.approvedIouAmount || 0),
+    actualFundIssued: Number(
+      er.actualFundIssued ??
+        er.iouRequestedComponent?.issuedAmount ??
+        Math.max(0, Number(er.actualSettlementExpense || 0) - Number(er.reimbursementAmount || 0))
+    ),
+    actualSettlementExpense: Number(er.actualSettlementExpense || 0),
+    employeePersonalContribution: Number(
+      er.employeePersonalContribution ?? er.reimbursementAmount ?? 0
+    ),
+    reimbursementAmount: Number(er.reimbursementAmount || 0),
+    paidAmount: Number(er.paidAmount || 0),
+    outstandingBalance: Number(er.outstandingBalance || 0),
+    paymentStatus: er.paymentStatus || "PENDING",
+    settlementApprovalDate: er.settlementApprovalDate
+      ? new Date(er.settlementApprovalDate).toISOString()
+      : "",
+    payments: empPayments,
+    createdAt: er.createdAt ? new Date(er.createdAt).toISOString() : "",
+    updatedAt: er.updatedAt ? new Date(er.updatedAt).toISOString() : "",
+  };
+}
+
+export function serializeIouSettlement(
+  s: any,
+  directCreditsOverride?: Array<{ status?: string | null; amount?: unknown }>
+) {
+  const reqCompByCostItem = new Map<string, any>();
+  for (const rc of s.iou?.requestedComponents || []) {
+    if (rc.jobCostItemId) reqCompByCostItem.set(rc.jobCostItemId, rc);
+  }
+  const issuedByCostItem = s.iou ? resolveIouComponentIssuedMap(s.iou) : new Map<string, Decimal>();
+  const stUpper = String(s.status || "").toUpperCase();
+  const isApprovedSettlement = stUpper === "APPROVED" || stUpper === "PARTIALLY_APPROVED";
+  const erByItemId = new Map<string, any>();
+  for (const er of s.employeeReimbursements || []) {
+    if (er.settlementExpenseItemId) {
+      erByItemId.set(er.settlementExpenseItemId, serializeEmployeeReimbursement(er));
+    }
+  }
+
+  const mapExpHistory = (h: any) => ({
+    id: h.id,
+    settlementId: h.settlementId,
+    expenseItemId: h.expenseItemId,
+    workflowId: h.workflowId || null,
+    workflowStageOrder: h.workflowStageOrder ?? null,
+    workflowStageName: h.workflowStageName || null,
+    approverUserId: h.approverUserId || null,
+    approverName: h.approverUser?.name || h.approverNameSnapshot || "System",
+    decision: h.decision,
+    comment: h.comment || null,
+    previousStatus: h.previousStatus,
+    newStatus: h.newStatus,
+    createdAt: h.createdAt ? new Date(h.createdAt).toISOString() : "",
+  });
+
+  const items = (s.items || []).map((it: any) => {
+    const rc = it.jobCostItemId ? reqCompByCostItem.get(it.jobCostItemId) : null;
+    const compIssued =
+      it.jobCostItemId && issuedByCostItem.has(it.jobCostItemId)
+        ? issuedByCostItem.get(it.jobCostItemId)!.toNumber()
+        : rc
+        ? Number(rc.issuedAmount || 0)
+        : s.iou && (s.items || []).length <= 1
+        ? Number(s.iou.amountIssued || 0)
+        : null;
+    const itemApprovalStatus = String(
+      it.approvalStatus || (isApprovedSettlement ? "APPROVED" : stUpper === "REJECTED" ? "REJECTED" : "PENDING")
+    ).toUpperCase();
+    const linkedEr = erByItemId.get(it.id) || null;
+    const computedPersonal = Number(it.personalMoneyAmount ?? 0);
+    const itemReimbPayable =
+      itemApprovalStatus === "REJECTED"
+        ? 0
+        : linkedEr
+        ? Number(linkedEr.outstandingBalance ?? linkedEr.reimbursementAmount ?? computedPersonal)
+        : computedPersonal;
+
+    return {
+      id: it.id,
+      settlementId: it.settlementId,
+      jobId: it.jobId,
+      rowNumber: it.rowNumber,
+      expenseDate: toDateKey(it.expenseDate) || "",
+      isUnbudgeted: Boolean(it.isUnbudgeted),
+      jobCostCategoryId: it.jobCostCategoryId || null,
+      jobCostCategoryName: it.jobCostCategoryName || null,
+      jobCostItemId: it.jobCostItemId || null,
+      componentName: it.componentName,
+      expenseClassification: it.expenseClassification || null,
+      description: it.description,
+      vendorName: it.vendorName || null,
+      receiptNumber: it.receiptNumber || null,
+      quantity: it.quantity != null ? Number(it.quantity) : null,
+      unit: it.unit || null,
+      unitPrice: it.unitPrice != null ? Number(it.unitPrice) : null,
+      amount: Number(it.amount || 0),
+      originalComponentAmount:
+        it.jobCostItem?.totalCost != null
+          ? Number(it.jobCostItem.totalCost)
+          : rc
+          ? Number(rc.estimatedTotalCost || 0)
+          : null,
+      requestedIouAmount: rc ? Number(rc.requestedAmount || 0) : null,
+      approvedIouAmount: rc ? Number(rc.approvedAmount || 0) : null,
+      actualFundIssued: compIssued,
+      paymentSource: it.paymentSource || "COMPANY_ADVANCE",
+      companyAdvanceAmount: Number(it.companyAdvanceAmount ?? it.amount ?? 0),
+      personalMoneyAmount: computedPersonal,
+      employeeReimbursementPayable: itemReimbPayable,
+      employeeReimbursement: linkedEr,
+      notes: it.notes || null,
+      status: it.status,
+      approvalStatus: itemApprovalStatus,
+      approvedById: it.approvedById || null,
+      approvedByName: it.approvedBy?.name || null,
+      approvedAt: it.approvedAt ? new Date(it.approvedAt).toISOString() : null,
+      rejectedById: it.rejectedById || null,
+      rejectedByName: it.rejectedBy?.name || null,
+      rejectedAt: it.rejectedAt ? new Date(it.rejectedAt).toISOString() : null,
+      decidedById: it.decidedById || null,
+      decidedByName: it.decidedBy?.name || it.approvedBy?.name || it.rejectedBy?.name || null,
+      decidedAt: it.decidedAt
+        ? new Date(it.decidedAt).toISOString()
+        : it.approvedAt
+        ? new Date(it.approvedAt).toISOString()
+        : it.rejectedAt
+        ? new Date(it.rejectedAt).toISOString()
+        : null,
+      approverComment: it.approverComment || null,
+      approvalHistories: (it.approvalHistories || []).map(mapExpHistory),
+      cancellationReason: it.cancellationReason || null,
+      attachments: (it.attachments || [])
+        .filter((a: any) => !a.deletedAt)
+        .map((a: any) => ({
+          id: a.id,
+          settlementId: a.settlementId,
+          expenseItemId: a.expenseItemId || null,
+          iouId: a.iouId || null,
+          jobId: a.jobId || null,
+          scope: a.scope,
+          fileName: a.fileName,
+          originalFileName: a.originalFileName || a.fileName,
+          storedFileName: a.storedFileName || null,
+          bucketName: a.bucketName,
+          storagePath: a.storagePath,
+          fileSize: a.fileSize,
+          fileType: a.fileType || null,
+          mimeType: a.mimeType,
+          fileUrl: `/api/iou-settlements/attachments/${a.id}`,
+          uploadedById: a.uploadedById || null,
+          uploadedByName: a.uploadedBy?.name || null,
+          createdAt: a.createdAt ? new Date(a.createdAt).toISOString() : "",
+        })),
+      createdAt: it.createdAt ? new Date(it.createdAt).toISOString() : "",
+    };
+  });
 
   const attachments = (s.attachments || [])
     .filter((a: any) => !a.deletedAt)
@@ -1086,6 +2123,8 @@ export function serializeIouSettlement(s: any) {
   const empPayments = (s.employeeReimbursementPayments || []).map((p: any) => ({
     id: p.id,
     paymentNumber: p.paymentNumber,
+    employeeReimbursementId: p.employeeReimbursementId || null,
+    reimbursementNumber: p.employeeReimbursement?.reimbursementNumber || null,
     settlementId: p.settlementId,
     settlementNumber: s.settlementNumber,
     iouId: p.iouId,
@@ -1117,12 +2156,57 @@ export function serializeIouSettlement(s: any) {
     createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : "",
   }));
 
-  const isApprovedSettlement = String(s.status || "").toUpperCase() === "APPROVED";
+  const directCredits =
+    directCreditsOverride !== undefined
+      ? directCreditsOverride
+      : s.iou?.reimbursements && Array.isArray(s.iou.settlements)
+      ? allocateIouDirectReimbursementsAcrossSettlements({
+          iouAmountIssued: s.iou.amountIssued,
+          settlements: s.iou.settlements,
+          reimbursements: s.iou.reimbursements,
+        }).get(s.id) || []
+      : s.iou?.reimbursements
+      ? (s.iou.reimbursements || []).filter(
+          (r: any) => String(r.status || "").toUpperCase() === "PAID" && r.settlementId === s.id
+        )
+      : [];
+
   const sSummary = computeSettlementReimbursementSummary({
     iouAmountIssued: s.iou?.amountIssued ?? 0,
+    settlementStatus: s.status,
     items: s.items || [],
     employeeReimbursementPayments: s.employeeReimbursementPayments || [],
+    directReimbursementCredits: directCredits,
   });
+  const activeStats = computeSettlementItemApprovalSummary(
+    s.items || [],
+    isApprovedSettlement ? "APPROVED" : "PENDING"
+  );
+
+  const hasAuthoritativeDirectCredits =
+    directCreditsOverride !== undefined ||
+    Boolean(s.iou?.reimbursements && Array.isArray(s.iou?.settlements));
+  const effectiveReimbPaid =
+    s.employeeReimbursementPayments && hasAuthoritativeDirectCredits
+      ? sSummary.reimbursementPaidAmount
+      : Math.max(sSummary.reimbursementPaidAmount, Number(s.reimbursementPaidAmount || 0));
+  const effectivePersonalContrib = s.items
+    ? sSummary.employeePersonalContribution
+    : Number(s.employeePersonalContribution || 0);
+  const effectiveReimbPayable = !isApprovedSettlement
+    ? 0
+    : hasAuthoritativeDirectCredits && s.items && s.employeeReimbursementPayments
+    ? sSummary.employeeReimbursementPayable
+    : Math.max(0, roundFinancial(effectivePersonalContrib - effectiveReimbPaid, 2).toNumber());
+  const effectiveReimbStatus = !isApprovedSettlement
+    ? "NONE"
+    : effectivePersonalContrib <= 0
+    ? "NONE"
+    : effectiveReimbPayable <= 0
+    ? "PAID"
+    : effectiveReimbPaid > 0
+    ? "PARTIALLY_PAID"
+    : "PENDING";
 
   return {
     id: s.id,
@@ -1146,6 +2230,22 @@ export function serializeIouSettlement(s: any) {
     settlementDate: toDateKey(s.settlementDate) || "",
     status: s.status,
     totalExpenseAmount: s.items ? sSummary.totalExpenseAmount : Number(s.totalExpenseAmount || 0),
+    approvedExpenseAmount: s.items
+      ? activeStats.approvedExpenseAmount
+      : Number(s.approvedExpenseAmount ?? (isApprovedSettlement ? s.totalExpenseAmount : 0)),
+    rejectedExpenseAmount: s.items
+      ? activeStats.rejectedExpenseAmount
+      : Number(s.rejectedExpenseAmount ?? 0),
+    pendingExpenseAmount: s.items
+      ? activeStats.pendingExpenseAmount
+      : Number(s.pendingExpenseAmount ?? 0),
+    itemApprovalStats: {
+      totalActiveCount: activeStats.totalActiveCount,
+      pendingCount: activeStats.pendingCount,
+      approvedCount: activeStats.approvedCount,
+      rejectedCount: activeStats.rejectedCount,
+    },
+    itemApprovalHistories: (s.expenseApprovalHistories || []).map(mapExpHistory),
     companyAdvanceUtilized: s.items
       ? sSummary.companyAdvanceUtilized
       : Number(s.companyAdvanceUtilized || 0),
@@ -1155,19 +2255,10 @@ export function serializeIouSettlement(s: any) {
     unusedCompanyAdvance: s.items
       ? sSummary.unusedCompanyAdvance
       : Number(s.unusedCompanyAdvance || 0),
-    reimbursementPaidAmount: s.employeeReimbursementPayments
-      ? sSummary.reimbursementPaidAmount
-      : Number(s.reimbursementPaidAmount || 0),
-    employeeReimbursementPayable: !isApprovedSettlement
-      ? 0
-      : s.items && s.employeeReimbursementPayments
-      ? sSummary.employeeReimbursementPayable
-      : Number(s.employeeReimbursementPayable || 0),
-    reimbursementStatus: !isApprovedSettlement
-      ? "NONE"
-      : s.items && s.employeeReimbursementPayments
-      ? sSummary.reimbursementStatus
-      : s.reimbursementStatus || "NONE",
+    reimbursementPaidAmount: effectiveReimbPaid,
+    employeeReimbursementPayable: effectiveReimbPayable,
+    reimbursementStatus: effectiveReimbStatus,
+    employeeReimbursements: (s.employeeReimbursements || []).map(serializeEmployeeReimbursement),
     employeeReimbursementPayments: empPayments,
     notes: s.notes || null,
     requiresReapproval: Boolean(s.requiresReapproval),
@@ -1234,6 +2325,11 @@ export function serializeIou(iou: any) {
     reimbursements: iou.reimbursements || [],
     employeeReimbursementPayments: iou.employeeReimbursementPayments || [],
   });
+  const directCreditsMap = allocateIouDirectReimbursementsAcrossSettlements({
+    iouAmountIssued: iou.amountIssued,
+    settlements: iou.settlements || [],
+    reimbursements: iou.reimbursements || [],
+  });
 
   return {
     id: iou.id,
@@ -1298,24 +2394,41 @@ export function serializeIou(iou: any) {
     settledAt: iou.settledAt ? new Date(iou.settledAt).toISOString() : null,
     createdById: iou.createdById || null,
     createdByName: iou.createdBy?.name || null,
-    settlements: (iou.settlements || []).map(serializeIouSettlement),
-    requestedComponents: (iou.requestedComponents || []).map((rc: any) => ({
-      id: rc.id,
-      iouId: rc.iouId,
-      jobId: rc.jobId,
-      jobCostCategoryId: rc.jobCostCategoryId || rc.jobCostItem?.categoryId || null,
-      jobCostItemId: rc.jobCostItemId,
-      categoryName: rc.jobCostCategory?.name || rc.categoryName || "General Cost Items",
-      itemNumber: rc.itemNumber ?? rc.jobCostItem?.itemNumber ?? null,
-      itemDescription: rc.jobCostItem?.description || rc.itemDescription || "",
-      rcNrc: rc.rcNrc ?? rc.jobCostItem?.rcNrc ?? null,
-      estimatedQuantity: Number(rc.jobCostItem?.quantity ?? rc.estimatedQuantity ?? 1),
-      estimatedRate: Number(rc.jobCostItem?.rate ?? rc.estimatedRate ?? 0),
-      estimatedTotalCost: Number(rc.jobCostItem?.totalCost ?? rc.estimatedTotalCost ?? 0),
-      requestedAmount: Number(rc.requestedAmount ?? 0),
-      approvedAmount: Number(rc.approvedAmount ?? 0),
-      createdAt: rc.createdAt ? new Date(rc.createdAt).toISOString() : undefined,
-    })),
+    settlements: (iou.settlements || []).map((s: any) =>
+      serializeIouSettlement(s, directCreditsMap.get(s.id) || [])
+    ),
+    employeeReimbursementPayments: (iou.employeeReimbursementPayments || []).map((p: any) =>
+      mapEmployeeReimbursementPaymentItem(p, {
+        iouNumber: iou.iouNumber || null,
+        jobCode: iou.job?.jobCode || null,
+        jobName: iou.job?.name || null,
+        fallbackEmployee: iou.requestedBy,
+      })
+    ),
+    requestedComponents: (() => {
+      const issuedMap = resolveIouComponentIssuedMap(iou);
+      return (iou.requestedComponents || []).map((rc: any) => ({
+        id: rc.id,
+        iouId: rc.iouId,
+        jobId: rc.jobId,
+        jobCostCategoryId: rc.jobCostCategoryId || rc.jobCostItem?.categoryId || null,
+        jobCostItemId: rc.jobCostItemId,
+        categoryName: rc.jobCostCategory?.name || rc.categoryName || "General Cost Items",
+        itemNumber: rc.itemNumber ?? rc.jobCostItem?.itemNumber ?? null,
+        itemDescription: rc.jobCostItem?.description || rc.itemDescription || "",
+        rcNrc: rc.rcNrc ?? rc.jobCostItem?.rcNrc ?? null,
+        estimatedQuantity: Number(rc.jobCostItem?.quantity ?? rc.estimatedQuantity ?? 1),
+        estimatedRate: Number(rc.jobCostItem?.rate ?? rc.estimatedRate ?? 0),
+        estimatedTotalCost: Number(rc.jobCostItem?.totalCost ?? rc.estimatedTotalCost ?? 0),
+        requestedAmount: Number(rc.requestedAmount ?? 0),
+        approvedAmount: Number(rc.approvedAmount ?? 0),
+        issuedAmount:
+          Number(rc.issuedAmount ?? 0) > 0
+            ? Number(rc.issuedAmount)
+            : issuedMap.get(rc.jobCostItemId)?.toNumber() ?? 0,
+        createdAt: rc.createdAt ? new Date(rc.createdAt).toISOString() : undefined,
+      }));
+    })(),
     returns: (iou.returns || []).map((r: any) => ({
       id: r.id,
       returnNumber: r.returnNumber,

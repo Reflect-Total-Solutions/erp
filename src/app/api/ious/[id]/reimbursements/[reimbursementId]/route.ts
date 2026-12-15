@@ -11,6 +11,7 @@ import {
 } from "@/lib/supabase";
 import { iouReimbursementActionSchema } from "@/lib/validations/iou";
 import {
+  buildIouEmployeeReimbursementPaymentsRelation,
   canUserAccessIouRecord,
   recalculateIouFinancesTx,
   serializeIou,
@@ -258,7 +259,17 @@ export async function PATCH(
             }),
           },
           returns: { orderBy: { createdAt: "desc" } },
-          reimbursements: { orderBy: { createdAt: "desc" } },
+          reimbursements: {
+            orderBy: { createdAt: "desc" },
+            include: {
+              settlement: { select: { id: true, settlementNumber: true } },
+              employee: { select: { id: true, name: true } },
+              authorizedBy: { select: { id: true, name: true } },
+              paidBy: { select: { id: true, name: true } },
+              cancelledBy: { select: { id: true, name: true } },
+            },
+          },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
         }),
       });
     });

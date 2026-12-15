@@ -50,6 +50,14 @@ export const iouWorkflowSchema = z.object({
     )
     .optional(),
   amountIssued: z.coerce.number().positive().max(100000000).optional(),
+  componentIssuedAmounts: z
+    .array(
+      z.object({
+        jobCostItemId: z.string().min(1),
+        issuedAmount: z.coerce.number().nonnegative().max(100000000),
+      })
+    )
+    .optional(),
   issueMethod: z.string().trim().max(100).optional().nullable(),
   issueReference: z.string().trim().max(200).optional().nullable(),
   issueDate: z.string().optional().nullable(),
@@ -150,17 +158,39 @@ export const iouSettlementWorkflowSchema = z.object({
   notes: z.string().trim().max(2000).optional().nullable(),
 });
 
-export const employeeReimbursementPaymentCreateSchema = z.object({
-  settlementId: z.string().min(1, "Settlement ID is required."),
-  paymentDate: z.string().min(1, "Payment date is required."),
-  amount: z.coerce
-    .number()
-    .positive("Payment amount must be greater than 0.")
-    .max(100000000, "Payment amount exceeds permitted limit."),
-  paymentMethod: z.string().trim().min(2, "Payment method is required.").max(100),
-  referenceNumber: z.string().trim().max(200).optional().nullable(),
-  notes: z.string().trim().max(2000).optional().nullable(),
-});
+export const iouSettlementItemDecisionSchema = z
+  .object({
+    decision: z.enum(["APPROVED", "REJECTED"]),
+    comment: z.string().trim().max(1000).optional().nullable(),
+    reason: z.string().trim().max(1000).optional().nullable(),
+  })
+  .superRefine((val, ctx) => {
+    const text = (val.comment || val.reason || "").trim();
+    if (val.decision === "REJECTED" && text.length < 3) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["comment"],
+        message: "A mandatory rejection reason (min 3 characters) is required when rejecting an expense item.",
+      });
+    }
+  });
+
+export const employeeReimbursementPaymentCreateSchema = z
+  .object({
+    employeeReimbursementId: z.string().min(1).optional().nullable(),
+    settlementId: z.string().min(1).optional().nullable(),
+    paymentDate: z.string().min(1, "Payment date is required."),
+    amount: z.coerce
+      .number()
+      .positive("Payment amount must be greater than 0.")
+      .max(100000000, "Payment amount exceeds permitted limit."),
+    paymentMethod: z.string().trim().min(2, "Payment method is required.").max(100),
+    referenceNumber: z.string().trim().max(200).optional().nullable(),
+    notes: z.string().trim().max(2000).optional().nullable(),
+  })
+  .refine((v) => Boolean(v.employeeReimbursementId || v.settlementId), {
+    message: "Employee reimbursement record or settlement ID is required.",
+  });
 
 export const employeeReimbursementPaymentReverseSchema = z.object({
   reason: z

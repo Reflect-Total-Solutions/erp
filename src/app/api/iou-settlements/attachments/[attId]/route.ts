@@ -153,7 +153,8 @@ export async function DELETE(
       return NextResponse.json({ success: false, error: vis.reason || "Forbidden." }, { status: 403 });
     }
 
-    if (String(att.settlement.status).toUpperCase() === "APPROVED") {
+    const attSt = String(att.settlement.status).toUpperCase();
+    if (attSt === "APPROVED" || attSt === "PARTIALLY_APPROVED") {
       return NextResponse.json(
         {
           success: false,

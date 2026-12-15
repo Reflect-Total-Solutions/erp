@@ -84,6 +84,7 @@ export async function POST(
         throw Object.assign(new Error("This payment has already been reversed."), { status: 422 });
       }
 
+      await tx.$queryRaw`SELECT id FROM "ious" WHERE id = ${existing.iouId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "iou_settlements" WHERE id = ${existing.settlementId} FOR UPDATE`;
 
       await (tx.employeeReimbursementPayment as any).update({
@@ -111,6 +112,11 @@ export async function POST(
               totalReturnedAmount: true,
               remainingBalance: true,
               reimbursementDue: true,
+              reimbursements: {
+                where: { status: "PAID" },
+                orderBy: { createdAt: "asc" },
+                select: { id: true, settlementId: true, status: true, amount: true },
+              },
             },
           },
           job: { select: { id: true, jobCode: true, name: true, clientName: true } },
@@ -124,6 +130,28 @@ export async function POST(
               reversedBy: { select: { id: true, name: true } },
             },
           },
+          ...(caps.hasEmployeeReimbursements
+            ? {
+                employeeReimbursements: {
+                  orderBy: { createdAt: "asc" },
+                  include: {
+                    settlement: { select: { id: true, settlementNumber: true } },
+                    iou: { select: { id: true, iouNumber: true } },
+                    job: { select: { id: true, jobCode: true, name: true, clientName: true } },
+                    jobCostCategory: { select: { id: true, name: true } },
+                    employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                    payments: {
+                      orderBy: { paymentDate: "desc" },
+                      include: {
+                        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                        createdBy: { select: { id: true, name: true } },
+                        reversedBy: { select: { id: true, name: true } },
+                      },
+                    },
+                  },
+                },
+              }
+            : {}),
           additionalApprovals: { orderBy: { createdAt: "asc" } },
         },
       });

@@ -9,12 +9,15 @@ import {
   dispatchEmployeeReimbursementNotificationsTx,
   getFinanceReimbursementUserIdsTx,
   recalculateIouFinancesTx,
+  syncAutoEmployeeReimbursementsOnSettlementApprovalTx,
 } from "@/lib/iou-helpers";
 import {
   buildIouSelect,
   buildIouSettlementSelect,
   getDbSchemaCapabilities,
+  sanitizeSettlementWriteData,
 } from "@/lib/db-schema-compat";
+import { computeSettlementItemApprovalSummary } from "@/lib/iou-calculations";
 import { roundFinancial } from "@/lib/financial";
 
 type TxOrClient = Prisma.TransactionClient | any;
@@ -561,6 +564,31 @@ export async function executeApprovalWorkflowActionTx(
   }
 
   // APPROVE action
+  if (workflow.moduleKey === "iouSettlements") {
+    const stCaps = await getDbSchemaCapabilities(tx);
+    if (stCaps.hasItemLevelApprovals) {
+      const stItems = await (tx.iouSettlementExpenseItem as any).findMany({
+        where: { settlementId: workflow.recordId, status: "ACTIVE" },
+        select: { id: true, status: true, amount: true, approvalStatus: true },
+      });
+      const itemAppSum = computeSettlementItemApprovalSummary(stItems, "PENDING");
+      if (itemAppSum.pendingCount > 0) {
+        throw Object.assign(
+          new Error(
+            `Cannot approve stage while ${itemAppSum.pendingCount} expense item(s) remain PENDING. Please approve or reject each expense item individually first.`
+          ),
+          { status: 422 }
+        );
+      }
+      if (itemAppSum.approvedCount === 0) {
+        throw Object.assign(
+          new Error("Cannot approve settlement stage because all active expense items are REJECTED."),
+          { status: 422 }
+        );
+      }
+    }
+  }
+
   await tx.approvalWorkflowApprover.update({
     where: { id: assignedApprover.id },
     data: {
@@ -953,31 +981,67 @@ export async function syncBusinessRecordApprovalOutcomeTx(
     const setCaps = await getDbSchemaCapabilities(tx);
     const settlement = await tx.iouSettlement.findUnique({
       where: { id: workflow.recordId },
-      select: buildIouSettlementSelect(setCaps),
+      select: buildIouSettlementSelect(setCaps, {
+        items: {
+          where: { status: "ACTIVE" },
+          select: {
+            id: true,
+            status: true,
+            amount: true,
+            ...(setCaps.hasItemLevelApprovals ? { approvalStatus: true } : {}),
+          },
+        },
+      }),
     });
     if (!settlement) return;
-    if (outcome === "APPROVED") {
-      const pendingOverruns = await tx.additionalCostApproval.count({
-        where: { settlementId: settlement.id, status: "PENDING" },
-      });
-      if (pendingOverruns > 0) {
-        throw Object.assign(
-          new Error(
-            `Cannot finalize settlement approval while ${pendingOverruns} Additional Cost Approval request(s) remain PENDING.`
-          ),
-          { status: 422 }
-        );
+
+    let finalOutcome: "APPROVED" | "PARTIALLY_APPROVED" | "REJECTED" = outcome;
+    let approvedAmtStr = Number(settlement.totalExpenseAmount || 0).toFixed(2);
+    let rejectedAmtStr = "0.00";
+    let pendingAmtStr = "0.00";
+
+    if (setCaps.hasItemLevelApprovals) {
+      const itemAppSum = computeSettlementItemApprovalSummary(
+        settlement.items || [],
+        "PENDING"
+      );
+      approvedAmtStr = itemAppSum.approvedExpenseAmount.toFixed(2);
+      rejectedAmtStr = itemAppSum.rejectedExpenseAmount.toFixed(2);
+      pendingAmtStr = itemAppSum.pendingExpenseAmount.toFixed(2);
+      if (outcome === "APPROVED") {
+        if (itemAppSum.pendingCount > 0) {
+          throw Object.assign(
+            new Error(
+              `Cannot finalize settlement while ${itemAppSum.pendingCount} expense item(s) remain PENDING.`
+            ),
+            { status: 422 }
+          );
+        }
+        if (itemAppSum.approvedCount === 0) {
+          finalOutcome = "REJECTED";
+        } else if (itemAppSum.rejectedCount > 0) {
+          finalOutcome = "PARTIALLY_APPROVED";
+        } else {
+          finalOutcome = "APPROVED";
+        }
       }
     }
+
     await tx.iouSettlement.update({
       where: { id: settlement.id },
-      data: {
-        status: outcome,
-        ...(outcome === "APPROVED"
-          ? { approvedById: actorUserId, approvedAt: now, requiresReapproval: false }
-          : { rejectedById: actorUserId, rejectedAt: now, rejectionReason: reason || null }),
-        updatedById: actorUserId,
-      },
+      data: sanitizeSettlementWriteData(
+        {
+          status: finalOutcome,
+          approvedExpenseAmount: approvedAmtStr,
+          rejectedExpenseAmount: rejectedAmtStr,
+          pendingExpenseAmount: pendingAmtStr,
+          ...(finalOutcome === "APPROVED" || finalOutcome === "PARTIALLY_APPROVED"
+            ? { approvedById: actorUserId, approvedAt: now, requiresReapproval: false }
+            : { rejectedById: actorUserId, rejectedAt: now, rejectionReason: reason || null }),
+          updatedById: actorUserId,
+        },
+        setCaps
+      ),
       select: { id: true },
     });
     await tx.iouSettlementAuditLog.create({
@@ -985,14 +1049,52 @@ export async function syncBusinessRecordApprovalOutcomeTx(
         settlementId: settlement.id,
         iouId: settlement.iouId,
         userId: actorUserId,
-        action: outcome === "APPROVED" ? "APPROVE" : "REJECT",
+        action:
+          finalOutcome === "PARTIALLY_APPROVED"
+            ? "PARTIAL_APPROVE"
+            : finalOutcome === "APPROVED"
+            ? "APPROVE"
+            : "REJECT",
         reason: reason || null,
         previousData: { status: settlement.status },
-        newData: { status: outcome, stageOrder, stageName },
+        newData: { status: finalOutcome, stageOrder, stageName },
       },
     });
+    if (
+      (finalOutcome === "APPROVED" || finalOutcome === "PARTIALLY_APPROVED") &&
+      setCaps.hasEmployeeReimbursements
+    ) {
+      await syncAutoEmployeeReimbursementsOnSettlementApprovalTx(tx, {
+        settlementId: settlement.id,
+        actorUserId,
+        approvalDate: now,
+      });
+    } else if (finalOutcome === "REJECTED" && (tx as any).additionalCostApproval) {
+      const pendingAddls = await (tx.additionalCostApproval as any).findMany({
+        where: { settlementId: settlement.id, status: "PENDING" },
+      });
+      for (const addl of pendingAddls) {
+        const rejNote =
+          reason || "Automatically rejected because the IOU Settlement was rejected.";
+        await (tx.additionalCostApproval as any).update({
+          where: { id: addl.id },
+          data: {
+            status: "REJECTED",
+            approvedAdditionalAmount: "0.00",
+            rejectedAdditionalAmount: addl.additionalAmountRequested,
+            decidedById: actorUserId,
+            decidedAt: now,
+            rejectionReason: rejNote,
+            decisionNotes: rejNote,
+          },
+        });
+      }
+    }
     await recalculateIouFinancesTx(settlement.iouId, tx);
-    if (outcome === "APPROVED" && setCaps.hasSettlementExt) {
+    if (
+      (finalOutcome === "APPROVED" || finalOutcome === "PARTIALLY_APPROVED") &&
+      setCaps.hasSettlementExt
+    ) {
       const postSet = await tx.iouSettlement.findUnique({
         where: { id: settlement.id },
         select: {
@@ -1009,9 +1111,12 @@ export async function syncBusinessRecordApprovalOutcomeTx(
           userIds: [...financeUserIds, settlement.employeeId],
           type: "EMPLOYEE_REIMBURSEMENT_APPROVED",
           title: `Reimbursement Payable Approved — ${settlement.settlementNumber}`,
-          message: `Settlement ${settlement.settlementNumber} is approved with LKR ${payableNum.toFixed(
-            2
-          )} reimbursement payable to ${postSet?.employee?.name || "Employee"}.`,
+          message: `Settlement ${settlement.settlementNumber} is ${finalOutcome.replace(
+            "_",
+            " "
+          )} with LKR ${payableNum.toFixed(2)} reimbursement payable to ${
+            postSet?.employee?.name || "Employee"
+          }.`,
           linkUrl: `/admin/employee-reimbursements`,
           dedupKeyPrefix: `ermb:approved:${settlement.id}:${payableNum.toFixed(2)}`,
           metadata: {

@@ -7,7 +7,11 @@ import { roundFinancial, Decimal } from "@/lib/financial";
 import { parseDateKeyToUtcMidnight } from "@/lib/supplier-payment-date";
 import { iouWorkflowSchema } from "@/lib/validations/iou";
 import { canTransitionIouStatus, isJobEligibleForIou } from "@/lib/iou-calculations";
-import { canUserAccessIouRecord, serializeIou } from "@/lib/iou-helpers";
+import {
+  buildIouEmployeeReimbursementPaymentsRelation,
+  canUserAccessIouRecord,
+  serializeIou,
+} from "@/lib/iou-helpers";
 import {
   WORKFLOW_DETAIL_INCLUDE,
   executeApprovalWorkflowActionTx,
@@ -53,6 +57,7 @@ export async function POST(
     amountApproved,
     componentApprovedAmounts,
     amountIssued,
+    componentIssuedAmounts,
     issueMethod,
     issueReference,
     issueDate,
@@ -291,8 +296,21 @@ export async function POST(
         }
         const approvedDec = roundFinancial(iou.amountApproved, 2);
         const requestedDec = roundFinancial(iou.amountRequested, 2);
+        const explicitIssuedMap = new Map<string, Decimal>();
+        let explicitIssuedSum = new Decimal(0);
+        if (componentIssuedAmounts && componentIssuedAmounts.length > 0) {
+          for (const ci of componentIssuedAmounts) {
+            const v = roundFinancial(ci.issuedAmount || 0, 2);
+            explicitIssuedMap.set(ci.jobCostItemId, v);
+            explicitIssuedSum = explicitIssuedSum.plus(v);
+          }
+        }
         const issuedDec =
-          amountIssued !== undefined ? roundFinancial(amountIssued, 2) : approvedDec;
+          amountIssued !== undefined
+            ? roundFinancial(amountIssued, 2)
+            : explicitIssuedMap.size > 0 && explicitIssuedSum.gt(0)
+            ? roundFinancial(explicitIssuedSum, 2)
+            : approvedDec;
         if (issuedDec.lte(0)) {
           throw Object.assign(new Error("Issued amount must be greater than 0.00."), {
             status: 422,
@@ -325,6 +343,64 @@ export async function POST(
           }
           issuedAtDate = parsedDate;
         }
+
+        // Persist component-level Fund Issued allocation cleanly on each IouRequestedComponent
+        if (caps.hasCompIssuedAmount) {
+          const existingComponents: any[] = await (tx.iouRequestedComponent as any).findMany({
+            where: { iouId: id },
+            orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
+          });
+          if (existingComponents.length > 0) {
+            const weightSum = existingComponents.reduce(
+              (s: Decimal, rc: any) =>
+                s.plus(
+                  roundFinancial(
+                    Number(rc.approvedAmount || 0) > 0
+                      ? rc.approvedAmount
+                      : Number(rc.requestedAmount || 0) > 0
+                      ? rc.requestedAmount
+                      : 0,
+                    2
+                  )
+                ),
+              new Decimal(0)
+            );
+            let runningIssued = new Decimal(0);
+            for (let idx = 0; idx < existingComponents.length; idx++) {
+              const rc = existingComponents[idx];
+              let compIssuedDec: Decimal;
+              if (explicitIssuedMap.has(rc.jobCostItemId)) {
+                compIssuedDec = explicitIssuedMap.get(rc.jobCostItemId)!;
+              } else if (existingComponents.length === 1) {
+                compIssuedDec = issuedDec;
+              } else if (weightSum.gt(0)) {
+                if (idx === existingComponents.length - 1) {
+                  compIssuedDec = roundFinancial(Decimal.max(0, issuedDec.minus(runningIssued)), 2);
+                } else {
+                  const w = roundFinancial(
+                    Number(rc.approvedAmount || 0) > 0 ? rc.approvedAmount : rc.requestedAmount || 0,
+                    2
+                  );
+                  compIssuedDec = roundFinancial(issuedDec.mul(w.div(weightSum)), 2);
+                  runningIssued = runningIssued.plus(compIssuedDec);
+                }
+              } else {
+                if (idx === existingComponents.length - 1) {
+                  compIssuedDec = roundFinancial(Decimal.max(0, issuedDec.minus(runningIssued)), 2);
+                } else {
+                  compIssuedDec = roundFinancial(issuedDec.div(existingComponents.length), 2);
+                  runningIssued = runningIssued.plus(compIssuedDec);
+                }
+              }
+
+              await (tx.iouRequestedComponent as any).update({
+                where: { id: rc.id },
+                data: { issuedAmount: compIssuedDec.toFixed(2) },
+              });
+            }
+          }
+        }
+
         nextStatus = "ISSUED";
         extraData.amountIssued = issuedDec.toFixed(2);
         extraData.remainingBalance = issuedDec.toFixed(2);
@@ -393,6 +469,8 @@ export async function POST(
           issuedBy: { select: { id: true, name: true, email: true } },
           rejectedBy: { select: { id: true, name: true, email: true } },
           cancelledBy: { select: { id: true, name: true, email: true } },
+          reimbursements: { where: { status: "PAID" }, orderBy: { createdAt: "asc" } },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
         }),
       });
 

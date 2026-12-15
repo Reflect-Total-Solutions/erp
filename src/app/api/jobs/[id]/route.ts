@@ -273,9 +273,12 @@ export async function GET(
             where: {
               jobId: id,
               status: "ACTIVE",
+              ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
               settlement: {
                 deletedAt: null,
-                status: "APPROVED",
+                status: caps.hasItemLevelApprovals
+                  ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+                  : "APPROVED",
               },
             },
             select: buildIouSettlementItemSelect(caps, {

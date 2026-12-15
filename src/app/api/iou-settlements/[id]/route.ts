@@ -19,10 +19,15 @@ import {
   checkIouExpenseDuplicateRisks,
   getJobCostItemsWithSettlementStatus,
   recalculateIouFinancesTx,
+  resolveSettlementLineApprovedBaselinesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
 import { syncSettlementAdditionalApprovalsTx } from "@/lib/additional-approval-helpers";
-import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow } from "@/lib/approval-engine";
+import { WORKFLOW_DETAIL_INCLUDE, serializeApprovalWorkflow, startApprovalWorkflowTx } from "@/lib/approval-engine";
+import {
+  buildFullIouSettlementDetailSelect,
+  resetSettlementItemsApprovalForCycleTx,
+} from "@/lib/iou-settlement-item-approvals";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -49,71 +54,7 @@ export async function GET(
     const caps = await getDbSchemaCapabilities(db);
     const settlement = await (db.iouSettlement as any).findFirst({
       where: { id, deletedAt: null },
-      select: buildIouSettlementSelect(caps, {
-        iou: {
-          select: buildIouSelect(caps, {
-            requestedBy: { select: { id: true, name: true, email: true } },
-            settlements: {
-              where: { deletedAt: null },
-              select: { id: true, settlementNumber: true, status: true, totalExpenseAmount: true },
-            },
-            returns: { where: { status: "RECORDED" } },
-            reimbursements: { orderBy: { createdAt: "desc" } },
-            requestedComponents: {
-              orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
-            },
-          }),
-        },
-        job: {
-          select: {
-            id: true,
-            jobCode: true,
-            name: true,
-            clientName: true,
-            status: true,
-            date: true,
-          },
-        },
-        employee: { select: { id: true, name: true, email: true } },
-        createdBy: { select: { id: true, name: true } },
-        submittedBy: { select: { id: true, name: true } },
-        approvedBy: { select: { id: true, name: true } },
-        rejectedBy: { select: { id: true, name: true } },
-        cancelledBy: { select: { id: true, name: true } },
-        items: {
-          orderBy: { rowNumber: "asc" },
-          select: buildIouSettlementItemSelect(caps, {
-            attachments: {
-              where: { deletedAt: null },
-              include: { uploadedBy: { select: { id: true, name: true } } },
-            },
-          }),
-        },
-        attachments: {
-          where: { deletedAt: null },
-          include: { uploadedBy: { select: { id: true, name: true } } },
-        },
-        ...(caps.hasEmployeeReimbursementPayments
-          ? {
-              employeeReimbursementPayments: {
-                orderBy: { paymentDate: "desc" },
-                include: {
-                  employee: { select: { id: true, name: true, email: true } },
-                  createdBy: { select: { id: true, name: true } },
-                  reversedBy: { select: { id: true, name: true } },
-                },
-              },
-            }
-          : {}),
-        auditLogs: {
-          orderBy: { createdAt: "desc" },
-          include: { user: { select: { id: true, name: true, email: true } } },
-        },
-        additionalApprovals: {
-          orderBy: { createdAt: "asc" },
-          include: { decidedBy: { select: { id: true, name: true } } },
-        },
-      }),
+      select: buildFullIouSettlementDetailSelect(caps),
     });
 
     if (!settlement) {
@@ -247,14 +188,14 @@ export async function PATCH(
       );
     }
 
-    const wasApproved = prevStatus === "APPROVED";
+    const wasApproved = prevStatus === "APPROVED" || prevStatus === "PARTIALLY_APPROVED";
     const trimmedReapprovalReason = (reapprovalReason || "").trim();
     if (wasApproved && trimmedReapprovalReason.length < 3) {
       return NextResponse.json(
         {
           success: false,
           error:
-            "Editing an Approved settlement requires a mandatory reason (min 3 characters) and triggers re-approval.",
+            "Editing an Approved or Partially Approved settlement requires a mandatory reason (min 3 characters) and triggers re-approval.",
         },
         { status: 422 }
       );
@@ -379,6 +320,42 @@ export async function PATCH(
 
     totalExpenseDec = roundFinancial(totalExpenseDec, 2);
 
+    const resolvedBaselines = await resolveSettlementLineApprovedBaselinesTx(db, {
+      iouId: existing.iouId,
+      excludeSettlementId: id,
+      items: normalizedItems.map((ni) => ({
+        jobCostItemId: ni.jobCostItemId,
+        isUnbudgeted: ni.isUnbudgeted,
+        amount: ni.amountDec.toNumber(),
+        paymentSource: ni.paymentSource,
+        companyAdvanceAmount: Number(ni.companyAdvanceAmountStr),
+        personalMoneyAmount: Number(ni.personalMoneyAmountStr),
+      })),
+    });
+    for (let idx = 0; idx < normalizedItems.length; idx++) {
+      const b = resolvedBaselines.lines[idx];
+      if (!b) continue;
+      normalizedItems[idx].paymentSource = b.paymentSource;
+      normalizedItems[idx].companyAdvanceAmountStr = roundFinancial(b.companyAdvanceAmount, 2).toFixed(2);
+      normalizedItems[idx].personalMoneyAmountStr = roundFinancial(b.personalMoneyAmount, 2).toFixed(2);
+      if (b.personalMoneyAmount > 0) {
+        const canRecordPersonal = await checkSessionPermission(
+          session,
+          "iouSettlements",
+          "recordPersonalContribution"
+        );
+        if (!canRecordPersonal) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Forbidden: You do not have permission to record Employee Personal Contributions.`,
+            },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
     const dupCheck = await checkIouExpenseDuplicateRisks({
       jobId: existing.jobId,
       items: normalizedItems.map((ni) => ({
@@ -440,6 +417,28 @@ export async function PATCH(
     };
 
     const updated = await db.$transaction(async (tx) => {
+      if (wasApproved) {
+        if (caps.hasEmployeeReimbursementPayments) {
+          const activePayCount = await (tx.employeeReimbursementPayment as any).count({
+            where: { settlementId: id, status: "ACTIVE" },
+          });
+          if (activePayCount > 0) {
+            throw Object.assign(
+              new Error(
+                "Cannot modify an approved settlement that already has active employee reimbursement payments. Reverse those payment(s) first."
+              ),
+              { status: 422 }
+            );
+          }
+        }
+        // Clear pending unpaid auto-reimbursements while settlement undergoes re-approval
+        if (caps.hasEmployeeReimbursements) {
+          await (tx.employeeReimbursement as any).deleteMany({
+            where: { settlementId: id, paidAmount: { lte: 0 } },
+          });
+        }
+      }
+
       // Preserve existing attachments on retained line IDs; only delete removed items
       const incomingIds = new Set(
         normalizedItems.map((ni) => ni.id).filter((v): v is string => Boolean(v))
@@ -552,6 +551,46 @@ export async function PATCH(
         select: { id: true },
       });
 
+      if (wasApproved || (nextStatus === "SUBMITTED" && prevStatus !== "SUBMITTED")) {
+        await resetSettlementItemsApprovalForCycleTx(tx, {
+          settlementId: id,
+          actorUserId: session.userId,
+          reason: wasApproved
+            ? trimmedReapprovalReason || "Settlement edited after approval; requires re-approval."
+            : "Settlement submitted for review.",
+        });
+      }
+
+      const activePostItems = await (tx.iouSettlementExpenseItem as any).findMany({
+        where: { settlementId: id, status: "ACTIVE" },
+        select: {
+          amount: true,
+          ...(caps.hasItemLevelApprovals ? { approvalStatus: true } : {}),
+        },
+      });
+      let postAppDec = new Decimal(0);
+      let postRejDec = new Decimal(0);
+      let postPenDec = new Decimal(0);
+      for (const apiItem of activePostItems) {
+        const aDec = roundFinancial(apiItem.amount || 0, 2);
+        const stApp = String(apiItem.approvalStatus || "PENDING").toUpperCase();
+        if (stApp === "APPROVED") postAppDec = postAppDec.plus(aDec);
+        else if (stApp === "REJECTED") postRejDec = postRejDec.plus(aDec);
+        else postPenDec = postPenDec.plus(aDec);
+      }
+      await (tx.iouSettlement as any).update({
+        where: { id },
+        data: sanitizeSettlementWriteData(
+          {
+            approvedExpenseAmount: roundFinancial(postAppDec, 2).toFixed(2),
+            rejectedExpenseAmount: roundFinancial(postRejDec, 2).toFixed(2),
+            pendingExpenseAmount: roundFinancial(postPenDec, 2).toFixed(2),
+          },
+          caps
+        ),
+        select: { id: true },
+      });
+
       await (tx.iouSettlementAuditLog as any).create({
         data: {
           settlementId: id,
@@ -572,51 +611,26 @@ export async function PATCH(
       // Immediately recalculate IOU & Job P&L (if it was APPROVED, it is now excluded until re-approved!)
       await recalculateIouFinancesTx(existing.iouId, tx);
 
-      if (wasApproved) {
+      if (wasApproved || (nextStatus === "SUBMITTED" && prevStatus !== "SUBMITTED")) {
         await syncSettlementAdditionalApprovalsTx(tx, {
           settlementId: id,
           actorUserId: session.userId,
+        });
+        await startApprovalWorkflowTx(tx, {
+          moduleKey: "iouSettlements",
+          operationKey: "IOU_SETTLEMENT_APPROVAL",
+          recordId: id,
+          recordReference: existing.settlementNumber,
+          recordTitle: `${existing.iou?.iouNumber || ""} Settlement`,
+          jobId: existing.jobId,
+          submittedById: session.userId,
+          comment: wasApproved ? trimmedReapprovalReason : notes ?? null,
         });
       }
 
       return (tx.iouSettlement as any).findUnique({
         where: { id },
-        select: buildIouSettlementSelect(caps, {
-          iou: {
-            select: {
-              id: true,
-              iouNumber: true,
-              amountRequested: true,
-              amountApproved: true,
-              amountIssued: true,
-              totalReturnedAmount: true,
-              remainingBalance: true,
-              reimbursementDue: true,
-            },
-          },
-          job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true } },
-          items: {
-            orderBy: { rowNumber: "asc" },
-            select: buildIouSettlementItemSelect(caps, {
-              attachments: { where: { deletedAt: null } },
-            }),
-          },
-          attachments: { where: { deletedAt: null } },
-          ...(caps.hasEmployeeReimbursementPayments
-            ? {
-                employeeReimbursementPayments: {
-                  orderBy: { paymentDate: "desc" },
-                  include: {
-                    employee: { select: { id: true, name: true, email: true } },
-                    createdBy: { select: { id: true, name: true } },
-                    reversedBy: { select: { id: true, name: true } },
-                  },
-                },
-              }
-            : {}),
-          auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
-        }),
+        select: buildFullIouSettlementDetailSelect(caps),
       });
     });
 

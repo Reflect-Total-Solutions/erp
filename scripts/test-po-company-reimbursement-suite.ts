@@ -15,6 +15,7 @@ import {
 } from "../src/lib/iou-excel-generator";
 import { extractLockablePoCostItemIds } from "../src/lib/po-helpers";
 import {
+  computeComponentAutoReimbursement,
   computeIouFinancialSummary,
   computeSettlementReimbursementSummary,
   normalizeExpensePaymentSourceAllocation,
@@ -22,7 +23,7 @@ import {
 import { computeJobFinancialAnalysis } from "../src/lib/job-financial-analysis";
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_MODULES } from "../src/lib/permissions";
 import { iouSettlementLineInputSchema } from "../src/lib/validations/iou";
-import { serializeIouSettlement } from "../src/lib/iou-helpers";
+import { serializeIou, serializeIouSettlement } from "../src/lib/iou-helpers";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -373,6 +374,10 @@ test("Schema compatibility builders strip un-migrated columns/relations when liv
     hasItemPaymentSource: false,
     hasPoComponentLocks: false,
     hasEmployeeReimbursementPayments: false,
+    hasEmployeeReimbursements: false,
+    hasCompIssuedAmount: false,
+    hasReimbFundIssued: false,
+    hasItemLevelApprovals: false,
   };
   const iouSel = buildIouSelect(legacyCaps, { employeeReimbursementPayments: true });
   assert.equal("advanceOverrideReason" in iouSel, false);
@@ -390,6 +395,7 @@ test("Schema compatibility builders strip un-migrated columns/relations when liv
   const itemSel = buildIouSettlementItemSelect(legacyCaps);
   assert.equal("paymentSource" in itemSel, false);
   assert.equal("personalMoneyAmount" in itemSel, false);
+  assert.equal("approvalStatus" in itemSel, false);
   assert.equal(itemSel.amount, true);
 
   const cleanIouWrite = sanitizeIouWriteData(
@@ -452,4 +458,220 @@ test("Employee reimbursement payable only becomes active when IOU Settlement sta
   assert.equal(approvedRes.employeePersonalContribution, 3000);
   assert.equal(approvedRes.employeeReimbursementPayable, 3000);
   assert.equal(approvedRes.reimbursementStatus, "PENDING");
+});
+
+test("Auto Employee Reimbursement Calculation Scenarios A, B, C & Advance Override (Approved IOU Baseline Only)", () => {
+  // Scenario A: Original 3,000, Requested 2,800, Approved 2,500, Actual 2,700 -> Reimbursement 200
+  const scA = computeComponentAutoReimbursement({
+    approvedIouAmount: 2500,
+    actualExpenseAmount: 2700,
+    hasComponentAllocation: true,
+    advanceOverrideActive: false,
+  });
+  assert.equal(scA.approvedIouAmount, 2500);
+  assert.equal(scA.actualExpenseAmount, 2700);
+  assert.equal(scA.reimbursementAmount, 200);
+  assert.equal(scA.companyAdvanceAmount, 2500);
+  assert.equal(scA.personalMoneyAmount, 200);
+  assert.equal(scA.paymentSource, "SPLIT");
+
+  // Scenario B: Approved 2,500, Actual 2,500 -> Reimbursement 0
+  const scB = computeComponentAutoReimbursement({
+    approvedIouAmount: 2500,
+    actualExpenseAmount: 2500,
+    hasComponentAllocation: true,
+    advanceOverrideActive: false,
+  });
+  assert.equal(scB.reimbursementAmount, 0);
+  assert.equal(scB.companyAdvanceAmount, 2500);
+  assert.equal(scB.personalMoneyAmount, 0);
+  assert.equal(scB.paymentSource, "COMPANY_ADVANCE");
+
+  // Scenario C: Approved 2,500, Actual 2,300 -> Reimbursement 0
+  const scC = computeComponentAutoReimbursement({
+    approvedIouAmount: 2500,
+    actualExpenseAmount: 2300,
+    hasComponentAllocation: true,
+    advanceOverrideActive: false,
+  });
+  assert.equal(scC.reimbursementAmount, 0);
+  assert.equal(scC.companyAdvanceAmount, 2300);
+  assert.equal(scC.personalMoneyAmount, 0);
+  assert.equal(scC.paymentSource, "COMPANY_ADVANCE");
+
+  // Even if client submits wrong source when component baseline is 2500 and actual is 2300, no positive reimbursement
+  const scCEvenIfFlagged = computeComponentAutoReimbursement({
+    approvedIouAmount: 2500,
+    actualExpenseAmount: 2300,
+    hasComponentAllocation: true,
+    advanceOverrideActive: false,
+    explicitPaymentSource: "EMPLOYEE_PERSONAL",
+    explicitCompanyAdvance: 0,
+    explicitPersonalMoney: 2300,
+  });
+  assert.equal(scCEvenIfFlagged.reimbursementAmount, 0);
+
+  // Advance Override (17k approved, 80k issued, 83k spent with explicit SPLIT 80k/3k) -> 3,000
+  const overrideRes = computeComponentAutoReimbursement({
+    approvedIouAmount: 17000,
+    actualExpenseAmount: 83000,
+    hasComponentAllocation: true,
+    advanceOverrideActive: true,
+    explicitPaymentSource: "SPLIT",
+    explicitCompanyAdvance: 80000,
+    explicitPersonalMoney: 3000,
+  });
+  assert.equal(overrideRes.reimbursementAmount, 3000);
+  assert.equal(overrideRes.companyAdvanceAmount, 80000);
+  assert.equal(overrideRes.personalMoneyAmount, 3000);
+});
+
+test("Fund Issued Baseline Scenarios: Orig 2,350 / Req 2,350 / Appr 2,350 / Fund Issued 1,500", () => {
+  // Case 1: Actual Expense 1,700 -> Reimbursement = MAX(0, 1700 - 1500) = 200 (ignores 2350 approved/orig)
+  const c1 = computeComponentAutoReimbursement({
+    fundIssuedAmount: 1500,
+    approvedIouAmount: 2350,
+    actualExpenseAmount: 1700,
+    hasComponentAllocation: true,
+  });
+  assert.equal(c1.fundIssuedAmount, 1500);
+  assert.equal(c1.reimbursementAmount, 200);
+  assert.equal(c1.personalMoneyAmount, 200);
+  assert.equal(c1.companyAdvanceAmount, 1500);
+  assert.equal(c1.unusedCompanyAdvance, 0);
+
+  // Case 2: Actual Expense 1,500 -> Reimbursement = 0
+  const c2 = computeComponentAutoReimbursement({
+    fundIssuedAmount: 1500,
+    approvedIouAmount: 2350,
+    actualExpenseAmount: 1500,
+    hasComponentAllocation: true,
+  });
+  assert.equal(c2.reimbursementAmount, 0);
+  assert.equal(c2.companyAdvanceAmount, 1500);
+  assert.equal(c2.unusedCompanyAdvance, 0);
+
+  // Case 3: Actual Expense 1,300 -> Reimbursement = 0, Unused Company Fund = 200
+  const c3 = computeComponentAutoReimbursement({
+    fundIssuedAmount: 1500,
+    approvedIouAmount: 2350,
+    actualExpenseAmount: 1300,
+    hasComponentAllocation: true,
+  });
+  assert.equal(c3.reimbursementAmount, 0);
+  assert.equal(c3.companyAdvanceAmount, 1300);
+  assert.equal(c3.unusedCompanyAdvance, 200);
+});
+
+test("Bidirectional reimbursement payment sync disables duplicate Pay Reimbursement across serializeIou & serializeIouSettlement", () => {
+  const baseSettlement = {
+    id: "set_sync_1",
+    settlementNumber: "IOU-SET-2026-9001",
+    iouId: "iou_sync_1",
+    iou: { iouNumber: "IOU-2026-9001", amountIssued: 1500 },
+    jobId: "job_1",
+    job: { jobCode: "JOB-001", name: "Sync Test" },
+    employeeId: "emp_1",
+    employee: { id: "emp_1", name: "Employee Sync", email: "sync@test.com" },
+    settlementDate: "2026-12-14T00:00:00.000Z",
+    status: "APPROVED",
+    totalExpenseAmount: 1700,
+    items: [
+      {
+        id: "item_sync_1",
+        status: "ACTIVE",
+        approvalStatus: "APPROVED",
+        amount: 1700,
+        paymentSource: "SPLIT",
+        companyAdvanceAmount: 1500,
+        personalMoneyAmount: 200,
+      },
+    ],
+    employeeReimbursementPayments: [],
+  };
+
+  // Channel B paid -> serializeIou reflects reimbursementDue = 0 & totalReimbursedAmount = 200
+  const iouAfterChannelB = serializeIou({
+    id: "iou_sync_1",
+    iouNumber: "IOU-2026-9001",
+    jobId: "job_1",
+    job: { id: "job_1", jobCode: "JOB-001", name: "Sync Test" },
+    requestedById: "emp_1",
+    requestedBy: { id: "emp_1", name: "Employee Sync", email: "sync@test.com" },
+    iouDate: "2026-12-14T00:00:00.000Z",
+    purpose: "Test",
+    amountRequested: 2350,
+    amountApproved: 2350,
+    amountIssued: 1500,
+    status: "AWAITING_REIMBURSEMENT",
+    settlements: [baseSettlement],
+    returns: [],
+    reimbursements: [],
+    employeeReimbursementPayments: [
+      {
+        id: "pay_b_1",
+        paymentNumber: "ERMB-0001",
+        settlementId: "set_sync_1",
+        iouId: "iou_sync_1",
+        jobId: "job_1",
+        employeeId: "emp_1",
+        paymentDate: "2026-12-14T00:00:00.000Z",
+        amount: 200,
+        paymentMethod: "Bank Transfer",
+        status: "ACTIVE",
+      },
+    ],
+  });
+  assert.equal(iouAfterChannelB.totalReimbursedAmount, 200);
+  assert.equal(iouAfterChannelB.reimbursementDue, 0);
+  assert.equal(iouAfterChannelB.employeeReimbursementPayments?.length, 1);
+
+  // Channel A paid (IouReimbursement PAID with settlementId null) -> settlement reflects Paid & payable = 0
+  const iouAfterChannelA = serializeIou({
+    id: "iou_sync_1",
+    iouNumber: "IOU-2026-9001",
+    jobId: "job_1",
+    job: { id: "job_1", jobCode: "JOB-001", name: "Sync Test" },
+    requestedById: "emp_1",
+    requestedBy: { id: "emp_1", name: "Employee Sync", email: "sync@test.com" },
+    iouDate: "2026-12-14T00:00:00.000Z",
+    purpose: "Test",
+    amountRequested: 2350,
+    amountApproved: 2350,
+    amountIssued: 1500,
+    status: "SETTLED",
+    settlements: [baseSettlement],
+    returns: [],
+    reimbursements: [
+      {
+        id: "rmb_a_1",
+        reimbursementNumber: "RMB-0001",
+        iouId: "iou_sync_1",
+        settlementId: null,
+        jobId: "job_1",
+        employeeId: "emp_1",
+        amount: 200,
+        status: "PAID",
+      },
+    ],
+    employeeReimbursementPayments: [],
+  });
+  assert.equal(iouAfterChannelA.reimbursementDue, 0);
+  assert.equal(iouAfterChannelA.settlements[0].reimbursementPaidAmount, 200);
+  assert.equal(iouAfterChannelA.settlements[0].employeeReimbursementPayable, 0);
+  assert.equal(iouAfterChannelA.settlements[0].reimbursementStatus, "PAID");
+
+  // Single settlement detail serialization when iou carries settlements + direct PAID IouReimbursement
+  const directSettlementView = serializeIouSettlement({
+    ...baseSettlement,
+    iou: {
+      iouNumber: "IOU-2026-9001",
+      amountIssued: 1500,
+      settlements: [baseSettlement],
+      reimbursements: [{ id: "rmb_a_1", settlementId: null, status: "PAID", amount: 200 }],
+    },
+  });
+  assert.equal(directSettlementView.reimbursementPaidAmount, 200);
+  assert.equal(directSettlementView.employeeReimbursementPayable, 0);
+  assert.equal(directSettlementView.reimbursementStatus, "PAID");
 });

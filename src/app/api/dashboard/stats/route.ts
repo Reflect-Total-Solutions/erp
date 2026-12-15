@@ -4,6 +4,7 @@ import { getSession } from "@/lib/auth";
 import { checkSessionPermission } from "@/lib/permissions";
 import { buildRecordVisibilityFilter } from "@/lib/data-visibility";
 import { computeClientPoEffectiveStatus } from "@/lib/client-po-helpers";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 // GET /api/dashboard/stats
 // Returns real-time database aggregations for the Executive Dashboard
@@ -27,6 +28,7 @@ export async function GET() {
     }
 
     const canViewFinancials = await checkSessionPermission(session, "dashboard", "viewFinancials");
+    const caps = await getDbSchemaCapabilities(prisma);
 
     // 1. Resolve record visibility filters for jobs and supplier invoices
     const jobVis = await buildRecordVisibilityFilter(session, "jobs", "submittedById");
@@ -128,14 +130,17 @@ export async function GET() {
           })
         : Promise.resolve({ _sum: { amount: 0 } }),
 
-      // 7C. Total Approved IOU Settlement Expenses (strictly APPROVED settlements, ACTIVE lines, scoped)
+      // 7C. Total Approved IOU Settlement Expenses (strictly APPROVED / PARTIALLY_APPROVED settlements, ACTIVE + APPROVED lines, scoped)
       (prisma as any).iouSettlementExpenseItem
         ? (prisma as any).iouSettlementExpenseItem.aggregate({
             where: {
               status: "ACTIVE",
+              ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
               settlement: {
                 deletedAt: null,
-                status: "APPROVED",
+                status: caps.hasItemLevelApprovals
+                  ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+                  : "APPROVED",
               },
               job: baseJobWhere,
             },

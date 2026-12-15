@@ -1106,8 +1106,15 @@ export type IouSettlementStatus =
   | "DRAFT"
   | "SUBMITTED"
   | "APPROVED"
+  | "PARTIALLY_APPROVED"
   | "REJECTED"
   | "CANCELLED"
+  | string;
+
+export type IouSettlementItemApprovalStatus =
+  | "PENDING"
+  | "APPROVED"
+  | "REJECTED"
   | string;
 
 export type IouReimbursementStatus =
@@ -1216,6 +1223,22 @@ export interface IouSettlementAttachmentItem {
   createdAt: string;
 }
 
+export interface IouSettlementExpenseApprovalHistoryItem {
+  id: string;
+  settlementId: string;
+  expenseItemId: string;
+  workflowId?: string | null;
+  workflowStageOrder?: number | null;
+  workflowStageName?: string | null;
+  approverUserId?: string | null;
+  approverName: string;
+  decision: "APPROVED" | "REJECTED" | "RESET_TO_PENDING" | string;
+  comment?: string | null;
+  previousStatus: string;
+  newStatus: string;
+  createdAt: string;
+}
+
 export interface IouSettlementExpenseLine {
   id: string;
   settlementId: string;
@@ -1235,11 +1258,29 @@ export interface IouSettlementExpenseLine {
   unit?: string | null;
   unitPrice?: number | null;
   amount: number;
+  originalComponentAmount?: number | null;
+  requestedIouAmount?: number | null;
+  approvedIouAmount?: number | null;
+  actualFundIssued?: number | null;
   paymentSource?: "COMPANY_ADVANCE" | "EMPLOYEE_PERSONAL" | "SPLIT";
   companyAdvanceAmount?: number;
   personalMoneyAmount?: number;
+  employeeReimbursementPayable?: number;
   notes?: string | null;
   status: "ACTIVE" | "CANCELLED" | string;
+  approvalStatus?: IouSettlementItemApprovalStatus;
+  approvedById?: string | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  rejectedById?: string | null;
+  rejectedByName?: string | null;
+  rejectedAt?: string | null;
+  decidedById?: string | null;
+  decidedByName?: string | null;
+  decidedAt?: string | null;
+  approverComment?: string | null;
+  employeeReimbursement?: EmployeeReimbursementRecord | null;
+  approvalHistories?: IouSettlementExpenseApprovalHistoryItem[];
   cancellationReason?: string | null;
   attachments?: IouSettlementAttachmentItem[];
   createdAt: string;
@@ -1261,6 +1302,8 @@ export interface IouSettlementAuditLogItem {
 export interface EmployeeReimbursementPaymentItem {
   id: string;
   paymentNumber: string;
+  employeeReimbursementId?: string | null;
+  reimbursementNumber?: string | null;
   settlementId: string;
   settlementNumber?: string | null;
   iouId: string;
@@ -1290,6 +1333,43 @@ export interface EmployeeReimbursementPaymentItem {
   createdAt: string;
 }
 
+export interface EmployeeReimbursementRecord {
+  id: string;
+  reimbursementNumber: string;
+  settlementId: string;
+  settlementNumber?: string | null;
+  settlementExpenseItemId?: string | null;
+  iouId: string;
+  iouNumber?: string | null;
+  iouRequestedComponentId?: string | null;
+  jobId: string;
+  jobCode?: string | null;
+  jobName?: string | null;
+  clientName?: string | null;
+  jobCostCategoryId?: string | null;
+  jobCostCategoryName?: string | null;
+  jobCostItemId?: string | null;
+  componentName: string;
+  employeeId: string;
+  employeeCode?: string | null;
+  employeeName?: string | null;
+  employeeEmail?: string | null;
+  originalComponentAmount: number;
+  requestedIouAmount: number;
+  approvedIouAmount: number;
+  actualFundIssued: number;
+  actualSettlementExpense: number;
+  employeePersonalContribution: number;
+  reimbursementAmount: number;
+  paidAmount: number;
+  outstandingBalance: number;
+  paymentStatus: "NONE" | "PENDING" | "PARTIALLY_PAID" | "PAID" | string;
+  settlementApprovalDate: string;
+  payments?: EmployeeReimbursementPaymentItem[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface IouSettlement {
   id: string;
   settlementNumber: string;
@@ -1310,6 +1390,16 @@ export interface IouSettlement {
   settlementDate: string;
   status: IouSettlementStatus;
   totalExpenseAmount: number;
+  approvedExpenseAmount?: number;
+  rejectedExpenseAmount?: number;
+  pendingExpenseAmount?: number;
+  itemApprovalStats?: {
+    totalActiveCount: number;
+    pendingCount: number;
+    approvedCount: number;
+    rejectedCount: number;
+  };
+  itemApprovalHistories?: IouSettlementExpenseApprovalHistoryItem[];
   companyAdvanceUtilized?: number;
   employeePersonalContribution?: number;
   unusedCompanyAdvance?: number;
@@ -1318,6 +1408,7 @@ export interface IouSettlement {
   reimbursementStatus?: "NONE" | "PENDING" | "PARTIALLY_PAID" | "PAID" | string;
   amountReturnedOnIou?: number;
   reimbursementDueOnIou?: number;
+  employeeReimbursements?: EmployeeReimbursementRecord[];
   employeeReimbursementPayments?: EmployeeReimbursementPaymentItem[];
   notes?: string | null;
   requiresReapproval?: boolean;
@@ -1367,6 +1458,7 @@ export interface IouRequestedComponentItem {
   estimatedTotalCost: number;
   requestedAmount: number;
   approvedAmount: number;
+  issuedAmount?: number;
   createdAt?: string;
 }
 
@@ -1425,6 +1517,7 @@ export interface Iou {
   settlements?: IouSettlement[];
   returns?: IouReturnItem[];
   reimbursements?: IouReimbursementItem[];
+  employeeReimbursementPayments?: EmployeeReimbursementPaymentItem[];
   requestedComponents?: IouRequestedComponentItem[];
   approvalHistory?: IouApprovalHistoryItem[];
   auditLogs?: IouAuditLogItem[];

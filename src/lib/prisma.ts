@@ -79,6 +79,8 @@ export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
     !anyClient.iouSettlementAttachment ||
     !anyClient.iouReturn ||
     !anyClient.iouReimbursement ||
+    !anyClient.employeeReimbursement ||
+    !anyClient.employeeReimbursementPayment ||
     !anyClient.clientPo ||
     !anyClient.clientPoAuditLog ||
     !anyClient.additionalCostApproval ||
@@ -92,7 +94,8 @@ export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
     !anyClient.approvalWorkflow ||
     !anyClient.approvalWorkflowStage ||
     !anyClient.approvalWorkflowApprover ||
-    !anyClient.approvalActionHistory
+    !anyClient.approvalActionHistory ||
+    !anyClient.iouSettlementExpenseApprovalHistory
   ) {
     return true;
   }
@@ -113,6 +116,10 @@ export function isStalePrismaClient(client: PrismaClient | undefined): boolean {
     !hasModelField(anyClient, "Iou", "requestedComponents") ||
     !hasModelField(anyClient, "IouRequestedComponent", "requestedAmount") ||
     !hasModelField(anyClient, "IouRequestedComponent", "approvedAmount") ||
+    !hasModelField(anyClient, "IouRequestedComponent", "issuedAmount") ||
+    !hasModelField(anyClient, "IouSettlement", "approvedExpenseAmount") ||
+    !hasModelField(anyClient, "IouSettlementExpenseItem", "approvalStatus") ||
+    !hasModelField(anyClient, "EmployeeReimbursement", "actualFundIssued") ||
     !hasModelField(anyClient, "Job", "approvalWorkflowId") ||
     !hasModelField(anyClient, "Job", "currentApprovalStage")
   ) {

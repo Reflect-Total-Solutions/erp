@@ -21,6 +21,31 @@ let adminClientInstance: SupabaseClient | null = null;
 let cachedAdminSignature = "";
 let publicClientInstance: SupabaseClient | null = null;
 let cachedPublicSignature = "";
+const verifiedBuckets = new Set<string>();
+
+function getBucketCacheKey(bucketName: string): string {
+  return `${getSupabaseUrl()}|${bucketName}`;
+}
+
+function isBucketNotFoundError(err: { message?: string; statusCode?: string | number; status?: number; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || "");
+  const statusCode = String(err.statusCode || err.status || "");
+  const msg = String(err.message || "");
+  return (
+    code === "NoSuchBucket" ||
+    statusCode === "404" ||
+    /bucket not found/i.test(msg) ||
+    /nosuchbucket/i.test(msg)
+  );
+}
+
+function isBucketAlreadyExistsError(err: { message?: string; statusCode?: string | number; status?: number; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const statusCode = String(err.statusCode || err.status || "");
+  const msg = String(err.message || "");
+  return statusCode === "409" || /already exists/i.test(msg) || /duplicate/i.test(msg);
+}
 
 function formatStorageErrorMessage(rawMessage?: string): string {
   const msg = String(rawMessage || "Unknown storage error");
@@ -29,7 +54,10 @@ function formatStorageErrorMessage(rawMessage?: string): string {
     /unregistered api key/i.test(msg) ||
     /invalid jwt/i.test(msg)
   ) {
-    return `Supabase Storage authentication failed (${msg}). Supabase Storage requires a 3-part Legacy service_role JWT key (starting with "eyJ...")—new "sb_secret_..." keys are rejected by the Storage API with "Invalid Compact JWS". Copy the Legacy service_role JWT from Supabase Dashboard -> Project Settings -> API Keys -> Legacy anon, service_role API keys, update SUPABASE_SERVICE_ROLE_KEY in .env (and your hosting environment variables), and restart/redeploy.`;
+    return `Supabase Storage authentication failed (${msg}). Please update SUPABASE_SERVICE_ROLE_KEY in .env (and your hosting environment variables) with a valid Secret key ("sb_secret_...") or Legacy service_role JWT ("eyJ...") from Supabase Dashboard -> Project Settings -> API Keys, then restart/redeploy.`;
+  }
+  if (/bucket not found|nosuchbucket/i.test(msg)) {
+    return `Supabase Storage bucket not found (${msg}). Ensure the required private bucket exists in Supabase Storage and that SUPABASE_SERVICE_ROLE_KEY has permission to access or create storage buckets.`;
   }
   return msg;
 }
@@ -72,6 +100,53 @@ export function getSupabaseClient(): SupabaseClient {
   return publicClientInstance;
 }
 
+async function ensureStorageBucketWithReason(
+  bucketName = SUPPLIER_INVOICES_BUCKET,
+  isPublic = false
+): Promise<{ ok: boolean; error?: string }> {
+  const cacheKey = getBucketCacheKey(bucketName);
+  if (verifiedBuckets.has(cacheKey)) {
+    return { ok: true };
+  }
+
+  const admin = getSupabaseAdmin();
+  try {
+    const { data: existingBucket, error: getErr } = await admin.storage.getBucket(bucketName);
+    if (existingBucket && !getErr) {
+      verifiedBuckets.add(cacheKey);
+      return { ok: true };
+    }
+
+    if (getErr && !isBucketNotFoundError(getErr)) {
+      const { data: buckets, error: listErr } = await admin.storage.listBuckets();
+      if (!listErr && buckets?.some((b) => b.name === bucketName)) {
+        verifiedBuckets.add(cacheKey);
+        return { ok: true };
+      }
+      if (listErr) {
+        console.warn("Supabase listBuckets warning:", listErr.message);
+      }
+    }
+
+    const { error: createErr } = await admin.storage.createBucket(bucketName, {
+      public: isPublic,
+    });
+    if (!createErr || isBucketAlreadyExistsError(createErr)) {
+      verifiedBuckets.add(cacheKey);
+      return { ok: true };
+    }
+
+    console.error(`Failed to create Supabase bucket "${bucketName}":`, createErr.message);
+    return { ok: false, error: formatStorageErrorMessage(createErr.message) };
+  } catch (err: any) {
+    console.error("ensureStorageBucket exception:", err);
+    return {
+      ok: false,
+      error: formatStorageErrorMessage(err?.message || `Failed to verify bucket "${bucketName}"`),
+    };
+  }
+}
+
 /**
  * Ensures a storage bucket exists.
  */
@@ -79,29 +154,65 @@ export async function ensureStorageBucket(
   bucketName = SUPPLIER_INVOICES_BUCKET,
   isPublic = false
 ): Promise<boolean> {
-  const admin = getSupabaseAdmin();
-  try {
-    const { data: buckets, error: listErr } = await admin.storage.listBuckets();
-    if (listErr) {
-      console.warn("Supabase listBuckets warning:", listErr.message);
-      return false;
-    }
+  const res = await ensureStorageBucketWithReason(bucketName, isPublic);
+  return res.ok;
+}
 
-    const exists = buckets?.some((b) => b.name === bucketName);
-    if (!exists) {
-      const { error: createErr } = await admin.storage.createBucket(bucketName, {
-        public: isPublic,
-      });
-      if (createErr) {
-        console.error(`Failed to create Supabase bucket "${bucketName}":`, createErr.message);
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    console.error("ensureStorageBucket exception:", err);
-    return false;
+async function uploadBufferWithBucketEnsure({
+  bucket,
+  isPublic = false,
+  storagePath,
+  buffer,
+  contentType,
+  upsert,
+  logLabel,
+}: {
+  bucket: string;
+  isPublic?: boolean;
+  storagePath: string;
+  buffer: Buffer | Uint8Array | ArrayBuffer;
+  contentType: string;
+  upsert: boolean;
+  logLabel: string;
+}): Promise<{ error: { message?: string } | null }> {
+  const ensured = await ensureStorageBucketWithReason(bucket, isPublic);
+  if (!ensured.ok) {
+    return {
+      error: {
+        message:
+          ensured.error ||
+          `Supabase Storage bucket "${bucket}" does not exist and could not be created.`,
+      },
+    };
   }
+
+  const admin = getSupabaseAdmin();
+  const options = {
+    contentType: contentType || "application/octet-stream",
+    upsert,
+  };
+
+  let { error: uploadError } = await admin.storage.from(bucket).upload(storagePath, buffer, options);
+
+  if (uploadError && isBucketNotFoundError(uploadError)) {
+    verifiedBuckets.delete(getBucketCacheKey(bucket));
+    const reEnsured = await ensureStorageBucketWithReason(bucket, isPublic);
+    if (reEnsured.ok) {
+      ({ error: uploadError } = await admin.storage.from(bucket).upload(storagePath, buffer, options));
+    } else {
+      console.error(`${logLabel}:`, uploadError);
+      return {
+        error: {
+          message: reEnsured.error || uploadError.message,
+        },
+      };
+    }
+  }
+
+  if (uploadError) {
+    console.error(`${logLabel}:`, uploadError);
+  }
+  return { error: uploadError };
 }
 
 export interface UploadResult {
@@ -140,7 +251,6 @@ export async function uploadSupplierInvoiceAttachment({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     // Sanitize folder path segments
@@ -161,15 +271,17 @@ export async function uploadSupplierInvoiceAttachment({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: true,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: true,
+      logLabel: "Supabase Storage upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase Storage upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -242,7 +354,6 @@ export async function uploadPurchaseOrderAttachment({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -260,15 +371,17 @@ export async function uploadPurchaseOrderAttachment({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: true,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: true,
+      logLabel: "Supabase PO Storage upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase PO Storage upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -417,7 +530,6 @@ export async function uploadToSupabaseStorage({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanFolder = (folder || "uploads").replace(/^\/+|\/+$/g, "");
@@ -431,15 +543,17 @@ export async function uploadToSupabaseStorage({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: true,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: true,
+      logLabel: "Supabase Storage upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase Storage upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -511,7 +625,6 @@ export async function uploadSupplierPaymentReceipt({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanSupCode = (supplierCode || "SUP").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -530,15 +643,17 @@ export async function uploadSupplierPaymentReceipt({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: true,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: true,
+      logLabel: "Supabase Payment Receipt upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase Payment Receipt upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -606,7 +721,6 @@ export async function uploadJobAdditionalExpenseReceipt({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -621,15 +735,17 @@ export async function uploadJobAdditionalExpenseReceipt({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: true,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: true,
+      logLabel: "Supabase Additional Expense Receipt upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase Additional Expense Receipt upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -703,7 +819,6 @@ export async function uploadIouSettlementAttachment({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -723,15 +838,17 @@ export async function uploadIouSettlementAttachment({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: false,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: false,
+      logLabel: "Supabase IOU Settlement attachment upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase IOU Settlement attachment upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",
@@ -836,7 +953,6 @@ export async function uploadClientPoDocument({
   bucket?: string;
 }): Promise<UploadResult> {
   try {
-    await ensureStorageBucket(bucket, false);
     const admin = getSupabaseAdmin();
 
     const cleanJobCode = (jobCode || "JOB").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -853,15 +969,17 @@ export async function uploadClientPoDocument({
     const formattedSize =
       sizeKB > 1024 ? `${(sizeKB / 1024).toFixed(1)} MB` : `${sizeKB || 1} KB`;
 
-    const { error: uploadError } = await admin.storage
-      .from(bucket)
-      .upload(storagePath, buffer, {
-        contentType: contentType || "application/octet-stream",
-        upsert: false,
-      });
+    const { error: uploadError } = await uploadBufferWithBucketEnsure({
+      bucket,
+      isPublic: false,
+      storagePath,
+      buffer,
+      contentType,
+      upsert: false,
+      logLabel: "Supabase Client PO upload error",
+    });
 
     if (uploadError) {
-      console.error("Supabase Client PO upload error:", uploadError);
       return {
         success: false,
         fileUrl: "",

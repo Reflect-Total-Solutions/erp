@@ -39,6 +39,7 @@ interface JobComponentSelectorProps {
   onChangeSelectedItemIds: (nextIds: string[]) => void;
   componentAllocations?: Record<string, string>;
   onChangeComponentAllocation?: (itemId: string, amountStr: string) => void;
+  allowCustomAllocation?: boolean;
   isLoading: boolean;
   loadError?: string;
 }
@@ -50,6 +51,7 @@ export function JobComponentSelector({
   onChangeSelectedItemIds,
   componentAllocations,
   onChangeComponentAllocation,
+  allowCustomAllocation = false,
   isLoading,
   loadError,
 }: JobComponentSelectorProps) {
@@ -370,35 +372,52 @@ export function JobComponentSelector({
                                   onClick={(e) => e.preventDefault()}
                                 >
                                   <span className="text-[11px] font-semibold text-blue-900">
-                                    Requested IOU Amount (LKR) <span className="text-rose-500">*</span>
+                                    Requested IOU Amount (LKR){" "}
+                                    {!allowCustomAllocation && (
+                                      <span className="text-[10px] font-normal text-slate-500">
+                                        (Full Component Cost)
+                                      </span>
+                                    )}
                                   </span>
                                   <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        onChangeComponentAllocation(
-                                          item.id,
-                                          Number(item.originalAmount || 0).toFixed(2)
-                                        );
-                                      }}
-                                      className="px-2 py-1 rounded border border-blue-200 bg-white hover:bg-blue-50 text-[10px] font-semibold text-blue-700 cursor-pointer"
-                                      title="Fill with original estimated cost"
-                                    >
-                                      Use Est.
-                                    </button>
+                                    {allowCustomAllocation && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          onChangeComponentAllocation(
+                                            item.id,
+                                            Number(item.originalAmount || 0).toFixed(2)
+                                          );
+                                        }}
+                                        className="px-2 py-1 rounded border border-blue-200 bg-white hover:bg-blue-50 text-[10px] font-semibold text-blue-700 cursor-pointer"
+                                        title="Fill with original estimated cost"
+                                      >
+                                        Use Est.
+                                      </button>
+                                    )}
                                     <input
                                       type="number"
                                       min="0.01"
                                       step="0.01"
-                                      value={componentAllocations?.[item.id] ?? ""}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onChange={(e) =>
-                                        onChangeComponentAllocation(item.id, e.target.value)
+                                      readOnly={!allowCustomAllocation}
+                                      value={
+                                        allowCustomAllocation
+                                          ? componentAllocations?.[item.id] ?? ""
+                                          : Number(item.originalAmount || 0).toFixed(2)
                                       }
+                                      onClick={(e) => e.stopPropagation()}
+                                      onChange={(e) => {
+                                        if (!allowCustomAllocation) return;
+                                        onChangeComponentAllocation(item.id, e.target.value);
+                                      }}
                                       placeholder="0.00"
-                                      className="h-7 w-32 rounded border border-blue-300 bg-white px-2 text-right text-xs font-mono font-bold text-slate-900 focus:border-blue-600 focus:outline-none"
+                                      className={`h-7 w-32 rounded border px-2 text-right text-xs font-mono font-bold text-slate-900 focus:outline-none ${
+                                        allowCustomAllocation
+                                          ? "border-blue-300 bg-white focus:border-blue-600"
+                                          : "border-slate-200 bg-slate-100 cursor-not-allowed"
+                                      }`}
                                     />
                                   </div>
                                 </div>

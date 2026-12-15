@@ -113,7 +113,10 @@ export function generateIouSettlementWorkbook(s: IouSettlement): XLSX.WorkBook {
     { Field: "Original Requested Amount", Value: roundFinancial(s.iouRequestedAmount || 0, 2).toNumber() },
     { Field: "Approved IOU Amount", Value: roundFinancial(s.iouApprovedAmount || 0, 2).toNumber() },
     { Field: "Actual Advance Given", Value: roundFinancial(s.iouAmountIssued || 0, 2).toNumber() },
-    { Field: "Total Actual Expenses", Value: roundFinancial(s.totalExpenseAmount || 0, 2).toNumber() },
+    { Field: "Total Actual Expenses (Submitted)", Value: roundFinancial(s.totalExpenseAmount || 0, 2).toNumber() },
+    { Field: "Approved Expenses Total", Value: roundFinancial(s.approvedExpenseAmount ?? s.totalExpenseAmount ?? 0, 2).toNumber() },
+    { Field: "Rejected Expenses Total", Value: roundFinancial(s.rejectedExpenseAmount ?? 0, 2).toNumber() },
+    { Field: "Pending Expenses Total", Value: roundFinancial(s.pendingExpenseAmount ?? 0, 2).toNumber() },
     { Field: "Company Advance Utilized", Value: roundFinancial(s.companyAdvanceUtilized || 0, 2).toNumber() },
     { Field: "Employee Personal Contribution", Value: roundFinancial(s.employeePersonalContribution || 0, 2).toNumber() },
     { Field: "Already Reimbursed", Value: roundFinancial(s.reimbursementPaidAmount || 0, 2).toNumber() },
@@ -140,6 +143,8 @@ export function generateIouSettlementWorkbook(s: IouSettlement): XLSX.WorkBook {
     "Company Advance (LKR)": roundFinancial(it.companyAdvanceAmount ?? it.amount ?? 0, 2).toNumber(),
     "Personal Money (LKR)": roundFinancial(it.personalMoneyAmount ?? 0, 2).toNumber(),
     "Total Amount (LKR)": roundFinancial(it.amount || 0, 2).toNumber(),
+    "Approval Status": it.approvalStatus || "PENDING",
+    "Approver Comment": it.approverComment || "—",
     Status: it.status,
   }));
   const wsLines = jsonToSheetWithCompanyHeader(
@@ -166,6 +171,36 @@ export function generateIouSettlementWorkbook(s: IouSettlement): XLSX.WorkBook {
     meta
   );
   XLSX.utils.book_append_sheet(wb, wsPay, "Reimbursement Payments");
+
+  if ((s.employeeReimbursements || []).length > 0) {
+    const autoRows = (s.employeeReimbursements || []).map((er) => ({
+      "Reimbursement #": er.reimbursementNumber,
+      "Employee Name": er.employeeName || s.employeeName || "—",
+      "Job Number": er.jobCode || s.jobCode || "—",
+      "Job Name": er.jobName || s.jobName || "—",
+      Component: er.componentName,
+      "Original Component (LKR)": roundFinancial(er.originalComponentAmount || 0, 2).toNumber(),
+      "Requested IOU (LKR)": roundFinancial(er.requestedIouAmount || 0, 2).toNumber(),
+      "Approved IOU (LKR)": roundFinancial(er.approvedIouAmount || 0, 2).toNumber(),
+      "Actual Fund Issued (LKR)": roundFinancial(er.actualFundIssued || 0, 2).toNumber(),
+      "Actual Expense (LKR)": roundFinancial(er.actualSettlementExpense || 0, 2).toNumber(),
+      "Personal Contribution (LKR)": roundFinancial(
+        er.employeePersonalContribution ?? er.reimbursementAmount ?? 0,
+        2
+      ).toNumber(),
+      "Reimbursement (LKR)": roundFinancial(er.reimbursementAmount || 0, 2).toNumber(),
+      "Paid (LKR)": roundFinancial(er.paidAmount || 0, 2).toNumber(),
+      "Outstanding (LKR)": roundFinancial(er.outstandingBalance || 0, 2).toNumber(),
+      "Approval Date": er.settlementApprovalDate?.slice(0, 10) || "—",
+      "Payment Status": er.paymentStatus,
+    }));
+    const wsAuto = jsonToSheetWithCompanyHeader(
+      autoRows,
+      "AUTO-GENERATED EMPLOYEE REIMBURSEMENTS",
+      meta
+    );
+    XLSX.utils.book_append_sheet(wb, wsAuto, "Auto Reimbursements");
+  }
 
   return wb;
 }

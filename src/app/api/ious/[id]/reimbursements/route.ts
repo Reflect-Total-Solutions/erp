@@ -13,6 +13,7 @@ import {
 } from "@/lib/supabase";
 import { iouReimbursementCreateSchema } from "@/lib/validations/iou";
 import {
+  buildIouEmployeeReimbursementPaymentsRelation,
   canUserAccessIouRecord,
   generateNextReimbursementNumberTx,
   recalculateIouFinancesTx,
@@ -167,7 +168,7 @@ export async function POST(
 
       if (dueDec.lte(0)) {
         throw Object.assign(
-          new Error("No additional reimbursement is due on this IOU."),
+          new Error("Reimbursement has already been paid in full. Duplicate payment is not allowed."),
           { status: 422 }
         );
       }
@@ -242,11 +243,13 @@ export async function POST(
           reimbursements: {
             orderBy: { createdAt: "desc" },
             include: {
+              settlement: { select: { id: true, settlementNumber: true } },
               employee: { select: { id: true, name: true } },
               authorizedBy: { select: { id: true, name: true } },
               paidBy: { select: { id: true, name: true } },
             },
           },
+          ...buildIouEmployeeReimbursementPaymentsRelation(caps),
         }),
       });
 

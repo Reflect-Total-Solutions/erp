@@ -5,7 +5,7 @@
 > **Database:** PostgreSQL (Neon.tech Serverless Postgres with Connection Pooling)  
 > **Object Storage:** Supabase Cloud Storage  
 > **Organization:** Reflect Total Solutions (Pvt) Ltd.  
-> **Document Last Updated:** December 10, 2026  
+> **Document Last Updated:** December 14, 2026  
 
 ---
 
@@ -241,7 +241,7 @@
 ### 3.11 IOU Management & Employee Advances
 - **Routes:** `/admin/ious`, `/admin/ious/[id]`
 - **Purpose:** Controlled cash advance workflow linked to eligible approved/active Jobs (`DRAFT -> SUBMITTED -> APPROVED -> ISSUED -> PARTIALLY_SETTLED / AWAITING_REIMBURSEMENT / SETTLED`, plus `REJECTED` / `CANCELLED`).
-- **Individual Job Component Selection & Distinct Advance Amounts:** Selecting an Approved Job automatically loads its existing `JobCostCategory` and `JobCostItem` quotation lines (`/api/ious/meta?jobId=...`), allowing category/job select-all or individual checkbox selection with component-level `requestedAmount` without altering the immutable Job quotation, persisted in `IouRequestedComponent`. `amountRequested`, `amountApproved`, and `amountIssued` are stored independently; approving or issuing an advance higher than `amountRequested` requires `ious:overrideAdvanceAmount` permission plus a mandatory `advanceOverrideReason` explanation.
+- **Individual Job Component Selection & Distinct Advance Lifecycle Values:** Selecting an Approved Job automatically loads its existing `JobCostCategory` and `JobCostItem` quotation lines (`/api/ious/meta?jobId=...`), retrieving each component's original amount (`JobCostItem.totalCost`). By default, employees request the exact full component amount (editable only when authorized via `ious:overrideAdvanceAmount`), persisted in `IouRequestedComponent` alongside `approvedAmount` and component-level `issuedAmount`. `amountRequested`, `amountApproved`, and `amountIssued` are preserved as distinct audit values (`ISSUE` may issue a lower fund than approved/requested without altering the quotation or requested baseline; issuing above requires `ious:overrideAdvanceAmount` + mandatory `advanceOverrideReason`).
 - **Segregation of Duties:** Non-admin creators/requesters cannot approve or reject their own IOUs.
 - **Cash Returns & Reimbursements:** Supports partial/full cash returns (`IouReturn`, numbered `IOU-RET-YYYY-XXXX`), legacy IOU excess reimbursements (`IouReimbursement`, numbered `IOU-RMB-YYYY-XXXX`), and settlement-level employee personal contribution repayments (`EmployeeReimbursementPayment`, numbered `ERMB-YYYY-XXXX`) with concurrency-safe `FOR UPDATE` row locking during financial recalculation.
 
@@ -253,7 +253,7 @@
 - **Dual Expense Line Classification:**
   1. **Existing Budgeted Component:** Links to a `JobCostItem` from the Job's quotation without mutating the immutable baseline cost, displaying prior Supplier Invoice and approved IOU spend on that item.
   2. **New / Unbudgeted Component (`isUnbudgeted = true`):** Captures unexpected job purchases without fabricating or altering `JobCostItem` quotation rows.
-- **Per-Line Payment Source Allocation:** Each expense line declares its `paymentSource` (`COMPANY_ADVANCE`, `EMPLOYEE_PERSONAL`, or `SPLIT`), with server-validated `Decimal.js` 2dp equality (`companyAdvanceAmount + personalMoneyAmount === amount`). Settlements track `companyAdvanceUtilized`, `employeePersonalContribution`, `unusedCompanyAdvance`, `reimbursementPaidAmount`, `employeeReimbursementPayable`, and `reimbursementStatus`. Any active settlement with an unresolved `PENDING` `AdditionalCostApproval` overrun is blocked from final settlement approval (`422`).
+- **Automatic Read-Only Reimbursement Calculation (Using Actual Fund Issued):** The Settlement form displays Job Number, Job Name, Component Name, `Original Component Amount`, `Requested IOU Amount`, `Approved IOU Amount`, and `Actual Fund Issued` (`IouRequestedComponent.issuedAmount` or proportional `Iou.amountIssued`), and automatically computes read-only `Employee Personal Contribution` and `Employee Reimbursement Payable` as `MAX(0, Actual Settlement Expense - Actual Fund Issued)` immediately as the employee enters `Actual Settlement Expense` (no manual reimbursement selection or editable reimbursement input). When positive, the form highlights `Company Must Pay Employee – LKR <amount>`; when `Actual < Actual Fund Issued`, reimbursement is `LKR 0.00` and `Unused Company Fund` flows into the existing `IouReturn` refund workflow. `computeComponentAutoReimbursement` and `resolveSettlementLineApprovedBaselinesTx` enforce `Decimal.js` 2dp calculations strictly against `Actual Fund Issued` (never Original Component Amount or Requested Amount). Any still-`PENDING` `AdditionalCostApproval` overrun on that settlement is automatically finalized alongside final settlement approval (`syncAutoEmployeeReimbursementsOnSettlementApprovalTx`) unless already explicitly decided (`REJECTED` / `PARTIALLY_APPROVED`). Editing or cancelling an approved settlement clears unpaid pending reimbursements and blocks if active reimbursement payments exist.
 - **Attachments:** Bills and receipts are server-validated by binary magic bytes (`PDF`, `JPG/JPEG`, `PNG`, `WebP`, `DOC/DOCX` up to 15 MB) and stored in the private `iou-settlements` Supabase Storage bucket, accessible only via authenticated API routes with automatic orphan cleanup on DB failure.
 
 ---
@@ -283,13 +283,14 @@
 
 ---
 
-### 3.16 Employee Reimbursements & Personal Money Tracking
+### 3.16 Employee Reimbursements & Automatic Personal Money Tracking
 - **Route:** `/admin/employee-reimbursements`
-- **Purpose:** Dedicated Finance workspace and settlement-level payable panel (`Employee Reimbursement Payable`) tracking expenses paid out of an employee's personal funds (`EMPLOYEE_PERSONAL` / `SPLIT` payment source allocations).
+- **Purpose:** Dedicated Finance workspace and settlement-level payable panel (`Employee Reimbursement Payable`) backed by the `EmployeeReimbursement` (`employee_reimbursements`) relational ledger, automatically generated upon final `APPROVED` IOU Settlements when `Actual Settlement Expense > Actual Fund Issued`.
 - **Capabilities:**
-  - Displays Employee Name, Employee ID (`EMP-XXXXXX` resolved from `User.id`), Job Number, IOU Reference, Total Actual Expenses, Company Advance Utilized, Employee Personal Contribution, Already Reimbursed, Outstanding Payable, and `EmployeeReimbursementStatus` (`NONE`, `PENDING`, `PARTIALLY_PAID`, `PAID`).
-  - **Approval Gate:** Only `APPROVED` IOU settlements release `employeeReimbursementPayable`, become visible in `/admin/employee-reimbursements`, and trigger `Notification` alerts (`category: "IOU_REIMBURSEMENT"`) to Finance reviewers and the employee (`DRAFT`, `SUBMITTED`, `REJECTED`, and `CANCELLED` settlements remain `NONE` with zero payable).
-  - Supports search by employee name/ID/IOU/settlement/job, status/job/date filters, partial & full reimbursement payments (`EmployeeReimbursementPayment`, numbered `ERMB-YYYY-XXXX`) with overpayment guards (`FOR UPDATE`), receipt upload/download in `iou-settlements`, mandatory-reason audited payment reversals, and Excel/print exports.
+  - **Automatic Creation Strictly Upon Final Approval:** Neither `DRAFT`, `SUBMITTED`, intermediate workflow stages, nor `REJECTED` settlements create `EmployeeReimbursement` records (`ERB-YYYY-XXXX`). Only final `APPROVED` status triggers `syncAutoEmployeeReimbursementsOnSettlementApprovalTx` inside the Prisma approval transaction (across both `/api/iou-settlements/[id]/workflow` and `/api/approval-workflows/[id]/action`). If actual expense is equal to or lower than the actual fund issued (`Actual <= Actual Fund Issued`), no positive reimbursement record is created; any unused company fund remains tracked on the IOU (`remainingBalance`) for return via `IouReturn`.
+  - **Concurrency & Duplicate Prevention:** Acquires row-level PostgreSQL locks (`SELECT ... FOR UPDATE`) and enforces a database `@unique` constraint on `settlementExpenseItemId` so repeated or concurrent settlement approval calls never create duplicate reimbursement records.
+  - **Complete Record Metadata & Employee-Wise Views:** Stores and displays Employee Name & ID (`EMP-XXXXXX`), Job Number & Name, Component Name, `Original Component Amount`, `Requested IOU Amount`, `Approved IOU Amount`, `Actual Fund Issued`, `Actual Settlement Expense`, `Employee Personal Contribution`, `Reimbursement Payable Amount`, `Paid Amount`, `Outstanding Balance`, IOU Settlement Reference, `Settlement Approval Date`, `Created Date`, `PaymentStatus` (`PENDING`, `PARTIALLY_PAID`, `PAID`), and interactive per-record Payment History modals.
+  - Supports employee-wise filtering & summary pills, search by employee/component/ERB/IOU/settlement/job, status/job/date filters, partial & full reimbursement payments (`EmployeeReimbursementPayment`, numbered `ERMB-YYYY-XXXX`) with overpayment guards (`FOR UPDATE`), receipt upload/download in `iou-settlements`, mandatory-reason audited payment reversals, `AuditLog` + `IouSettlementAuditLog` trails, `IOU_REIMBURSEMENT` notifications, and Excel/print exports.
 - **RBAC Enforcement:** Governed by `iouSettlements:recordPersonalContribution`, `iouSettlements:viewReimbursements`, `iouSettlements:recordReimbursement`, and `iouSettlements:reverseReimbursement` (alongside `viewOwn` / `viewTeam` / `viewAll` visibility filtering).
 
 ---
@@ -441,13 +442,15 @@ erDiagram
     IouSettlementExpenseItem ||--o{ IouSettlementAttachment : line_receipts
     JobCostItem ||--o| PoComponentLock : locked_by_po_trace
     PurchaseOrder ||--o{ PoComponentLock : holds_locks
+    IouSettlement ||--o{ EmployeeReimbursement : generates_reimbursements
+    EmployeeReimbursement ||--o{ EmployeeReimbursementPayment : settles_item_reimbursement
     IouSettlement ||--o{ EmployeeReimbursementPayment : reimburses_personal_spend
     User ||--o{ EmployeeReimbursementPayment : receives_reimbursement
 ```
 
 ---
 
-### 5.2 Model Dictionary (52 Tables)
+### 5.2 Model Dictionary (53 Tables)
 
 | Model Name | Table Name | Purpose | Key Relations |
 |---|---|---|---|
@@ -490,9 +493,9 @@ erDiagram
 | `Notification` | `notifications` | System and payment reminder notification center | `User` |
 | `JobAdditionalExpense` | `job_additional_expenses` | Direct site expenses (transport, fuel, labour) | `Job`, `audits` |
 | `JobAdditionalExpenseAuditLog` | `job_additional_expense_audit_logs` | Audit trail for job expense modifications | `JobAdditionalExpense`, `actor` |
-| `IouNumberSequence` | `iou_number_sequences` | Atomic yearly sequences for `IOU`, `IOU-SET`, `IOU-RET`, `IOU-RMB` | Series key (`prefix-YYYY`) |
+| `IouNumberSequence` | `iou_number_sequences` | Atomic yearly sequences for `IOU`, `IOU-SET`, `IOU-RET`, `IOU-RMB`, `ERB`, `ERMB` | Series key (`prefix-YYYY`) |
 | `Iou` | `ious` | Employee job cash advances and live balance rollups | `Job`, `requestedBy`, `requestedComponents`, `settlements`, `returns`, `reimbursements` |
-| `IouRequestedComponent` | `iou_requested_components` | Relational join linking an IOU Request to individual `JobCostCategory` & `JobCostItem` components | `Iou`, `Job`, `JobCostCategory`, `JobCostItem` |
+| `IouRequestedComponent` | `iou_requested_components` | Relational join linking an IOU Request to individual `JobCostCategory` & `JobCostItem` components with `estimatedTotalCost`, `requestedAmount`, `approvedAmount`, and `issuedAmount` | `Iou`, `Job`, `JobCostCategory`, `JobCostItem` |
 | `IouApprovalHistory` | `iou_approval_history` | Step-by-step workflow transition log for IOUs | `Iou`, `user` |
 | `IouAuditLog` | `iou_audit_logs` | Immutable JSON change audit trail for IOUs | `Iou`, `user` |
 | `IouSettlement` | `iou_settlements` | Staged or full expense settlement headers against issued IOUs | `Iou`, `Job`, `employee`, `items`, `attachments` |
@@ -513,7 +516,8 @@ erDiagram
 | `ApprovalWorkflowApprover` | `approval_workflow_approvers` | Snapshot of assigned stage reviewers and individual approvals/rejections | `ApprovalWorkflowStage`, `User` |
 | `ApprovalActionHistory` | `approval_action_histories` | Immutable audit timeline of submissions, stage approvals, comments, and rejections | `ApprovalWorkflow`, `actorUser` |
 | `PoComponentLock` | `po_component_locks` | Exclusive active lock on a `JobCostItem` while a submitted PO Trace (`PENDING`/`UNDER_REVIEW`) awaits approval | `PurchaseOrder`, `JobCostItem`, `Job`, `lockedBy` |
-| `EmployeeReimbursementPayment` | `employee_reimbursement_payments` | Partial/full repayment records (`ERMB-YYYY-XXXX`) settling employee personal spend on an IOU settlement, with receipt metadata and reversal audit fields | `IouSettlement`, `Iou`, `Job`, `employee`, `paidBy`, `reversedBy` |
+| `EmployeeReimbursement` | `employee_reimbursements` | Auto-generated employee reimbursement records (`ERB-YYYY-XXXX`) created strictly upon final `APPROVED` IOU Settlement (`MAX(0, Actual Settlement Expense - Actual Fund Issued)`), storing original/requested/approved/issued/expense/personal/payable amounts with idempotent unique expense-item link | `IouSettlement`, `IouSettlementExpenseItem`, `Iou`, `IouRequestedComponent`, `Job`, `employee`, `payments` |
+| `EmployeeReimbursementPayment` | `employee_reimbursement_payments` | Partial/full repayment records (`ERMB-YYYY-XXXX`) settling employee reimbursements (`EmployeeReimbursement`) on an approved IOU settlement, with receipt metadata and reversal audit fields | `EmployeeReimbursement`, `IouSettlement`, `Iou`, `Job`, `employee`, `paidBy`, `reversedBy` |
 
 ---
 
@@ -612,7 +616,7 @@ All user passwords are encrypted using `argon2id`, the winner of the Password Ha
 | `POST` | `/api/iou-settlements/[id]/workflow` | Transition settlement (`SUBMIT`, `APPROVE`, `REJECT`, `CANCEL`, `RETURN_TO_DRAFT`) |
 | `POST` | `/api/iou-settlements/[id]/attachments` | Upload additional settlement-level or line-level bills/receipts |
 | `GET/DELETE` | `/api/iou-settlements/attachments/[attId]` | Authenticated download / Delete bill attachment from DB + Supabase |
-| `GET/POST` | `/api/employee-reimbursements` | Finance employee reimbursement dashboard dataset / Record partial or full personal-spend payout (`ERMB-YYYY-XXXX`) |
+| `GET/POST` | `/api/employee-reimbursements` | Auto-generated `EmployeeReimbursement` register (employee/job/date/status filters & employee-wise summary) / Record partial or full payout (`ERMB-YYYY-XXXX`) against `employeeReimbursementId` or `settlementId` |
 | `POST` | `/api/employee-reimbursements/payments/[paymentId]/reverse` | Reverse a recorded reimbursement payment with mandatory audit reason |
 | `GET` | `/api/employee-reimbursements/payments/[paymentId]/receipt` | Authenticated signed URL preview/download for reimbursement proof in `iou-settlements` |
 
@@ -810,6 +814,27 @@ cp .env.example .env
    - Adds per-line `paymentSource` (`COMPANY_ADVANCE`, `EMPLOYEE_PERSONAL`, `SPLIT`) and `companyAdvanceAmount` / `personalMoneyAmount` on `IouSettlementExpenseItem` with exact `Decimal.js` 2dp equality validation (`companyAdvanceUtilized`, `employeePersonalContribution`, `unusedCompanyAdvance`, `reimbursementPaidAmount`, `employeeReimbursementPayable`, `reimbursementStatus`).
    - Finance users record partial or full payouts via `EmployeeReimbursementPayment` (`ERMB-YYYY-XXXX`) **only once the parent `IouSettlement` reaches `APPROVED`**, upload receipts to private Supabase `iou-settlements`, view/download via signed URLs, or reverse payments with mandatory audit reasons. Notifications (`category: "IOU_REIMBURSEMENT"`) notify Finance reviewers and the employee upon settlement approval, partial payment, and full settlement without duplicate alerts or P&L double-counting.
    - Covered by RBAC permissions `ious:overrideAdvanceAmount`, `iouSettlements:recordPersonalContribution`, `iouSettlements:viewReimbursements`, `iouSettlements:recordReimbursement`, and `iouSettlements:reverseReimbursement`, and verified via `scripts/test-po-company-reimbursement-suite.ts` (`npm test`) and `scripts/test-po-locks-and-reimbursements-db.ts` (`npm run test:po-reimb:db`).
+
+---
+
+## 14. Recent Extensions: Individual Expense-Level Approval & Rejection in IOU Settlements
+
+1. **Database Schema & Migration (`20261214160000_add_individual_expense_item_approvals`)**
+   - Added `PARTIALLY_APPROVED` to `IouSettlementStatus`, introduced enum `IouSettlementItemApprovalStatus` (`PENDING`, `APPROVED`, `REJECTED`), and added `approved_expense_amount`, `rejected_expense_amount`, and `pending_expense_amount` summary columns on `IouSettlement`.
+   - Added per-item approval tracking (`approval_status`, `approved_by_id`, `approved_at`, `rejected_by_id`, `rejected_at`, `decided_by_id`, `decided_at`, `approver_comment`) on `IouSettlementExpenseItem`.
+   - Created `IouSettlementExpenseApprovalHistory` (`iou_settlement_expense_approval_histories`) to maintain an immutable chronological audit log of every item decision (`APPROVED`, `REJECTED`, `RESET_TO_PENDING`), workflow stage, actor, comment/reason, and status transition.
+   - Pre-existing `APPROVED` and `REJECTED` settlements were backfilled without altering historical financial values; `src/lib/prisma.ts` and `src/lib/db-schema-compat.ts` (`hasItemLevelApprovals`) enforce runtime detection and safe fallback on un-restarted or unmigrated processes.
+2. **Backend Engine, API Endpoints & Concurrency Control (`src/lib/iou-settlement-item-approvals.ts`)**
+   - `POST /api/iou-settlements/[id]/items/[itemId]/approve`, `POST /api/iou-settlements/[id]/items/[itemId]/reject`, and `POST /api/iou-settlements/[id]/items/[itemId]/decision` process individual expense decisions transactionally using PostgreSQL `SELECT ... FOR UPDATE` row locks across settlement, IOU, expense item, and active workflow rows.
+   - `GET /api/iou-settlements/[id]/items/[itemId]/history` returns per-item decision history; `GET /api/iou-settlements/[id]/item-approvals` returns settlement-level submitted, approved, rejected, and pending totals plus item statuses and histories.
+   - Prevents duplicate decisions on already-decided items (`409 Conflict`), mandates a rejection reason (`min 3 characters`), enforces active Dynamic Approval Workflow stage & assigned-approver restrictions (`403 Forbidden`), and blocks settlement/stage finalization (`422`) whenever any active expense item remains `PENDING`.
+3. **Settlement Status, Job P&L & Employee Reimbursement Rules**
+   - `PENDING` items and `REJECTED` items NEVER contribute to Job Actual Cost, Profit & Loss (`src/lib/job-financial-analysis.ts`, `src/lib/financial-recalculation.ts`, `src/lib/profit-loss-report.ts`), IOU settled totals (`src/lib/iou-calculations.ts`), or `EmployeeReimbursement` records (`syncAutoEmployeeReimbursementsOnSettlementApprovalTx`).
+   - Mixed item decisions finalize to `PARTIALLY_APPROVED` once all items are decided and all workflow stages complete (`APPROVED` if 100% approved, `REJECTED` if 100% rejected), preserving any prior `EmployeeReimbursementPayment` records and history cleanly across re-approval cycles.
+4. **UI & Exports (`/admin/iou-settlements/[id]`, `src/lib/iou-excel-generator.ts`)**
+   - Replaced the passive flat breakdown table on `/admin/iou-settlements/[id]` (`src/components/admin/views/iou-settlement-details-view.tsx`) with individual expense item approval cards showing Component Name, Category, Original/Requested/Approved/Fund Issued amounts, Actual Expense, Personal Contribution, Reimbursement Payable, Description, Bills/Receipts, Status Badge, Approver Comments, independent **Approve** & **Reject** modals, and expandable item history without page reload.
+5. **Automated Verification**
+   - Verified via unit tests (`scripts/test-item-level-approvals-suite.ts` via `npm test`) and live PostgreSQL integration tests (`scripts/test-item-level-approvals-db.ts` via `npm run test:item-approvals:db`).
 
 ---
 

@@ -23,7 +23,10 @@ import { useAdminData } from "@/context/admin-data-context";
 import { StatusBadge } from "@/components/admin/ui/badge";
 import { DashboardSkeleton } from "@/components/ui/loading/dashboard-skeleton";
 import { Decimal, formatCurrency, roundFinancial, toDecimal } from "@/lib/financial";
-import { IOU_EXPENSE_CLASSIFICATIONS } from "@/lib/iou-calculations";
+import {
+  IOU_EXPENSE_CLASSIFICATIONS,
+  computeComponentAutoReimbursement,
+} from "@/lib/iou-calculations";
 import { Iou, IouSettlement, JobCostItemSettlementInfo } from "@/types/admin";
 
 interface JobCostCategoryGroup {
@@ -99,7 +102,6 @@ export function IouSettlementFormView({
     : can("iouSettlements", "create");
   const canSubmit = can("iouSettlements", "submit");
   const canUpload = can("iouSettlements", "uploadAttachment");
-  const canRecordPersonal = can("iouSettlements", "recordPersonalContribution");
 
   const [isLoading, setIsLoading] = useState(true);
   const [eligibleIous, setEligibleIous] = useState<Iou[]>([]);
@@ -258,6 +260,25 @@ export function IouSettlementFormView({
     return map;
   }, [categories]);
 
+  const requestedCompMap = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const rc of selectedIou?.requestedComponents || []) {
+      if (rc.jobCostItemId) map.set(rc.jobCostItemId, rc);
+    }
+    return map;
+  }, [selectedIou]);
+
+  const getComponentIssuedAmount = useCallback(
+    (rc: any) => {
+      if (!rc) return Number(selectedIou?.amountIssued || 0);
+      if (Number(rc.issuedAmount ?? 0) > 0) return Number(rc.issuedAmount);
+      const count = selectedIou?.requestedComponents?.length || 0;
+      if (count === 1) return Number(selectedIou?.amountIssued || 0);
+      return Number(rc.approvedAmount || 0);
+    },
+    [selectedIou]
+  );
+
   const updateLine = (key: string, patch: Partial<DraftExpenseLine>) => {
     setLines((prev) =>
       prev.map((l) => {
@@ -274,27 +295,30 @@ export function IouSettlementFormView({
             next.amount = roundFinancial(q.mul(p), 2).toFixed(2);
           }
         }
-        // Keep payment-source split amounts synchronized unless manually editing split fields
+
         const totalDec = roundFinancial(next.amount || 0, 2);
-        if (next.paymentSource === "COMPANY_ADVANCE") {
-          next.companyAdvanceAmount = totalDec.gt(0) ? totalDec.toFixed(2) : "0.00";
-          next.personalMoneyAmount = "0.00";
-        } else if (next.paymentSource === "EMPLOYEE_PERSONAL") {
+        const rc =
+          next.jobCostItemId && !next.isUnbudgeted
+            ? requestedCompMap.get(next.jobCostItemId)
+            : null;
+        const fundIssuedBaseline = rc
+          ? getComponentIssuedAmount(rc)
+          : Number(selectedIou?.amountIssued || 0);
+
+        if (totalDec.gt(0)) {
+          const auto = computeComponentAutoReimbursement({
+            fundIssuedAmount: fundIssuedBaseline,
+            approvedIouAmount: rc ? Number(rc.approvedAmount || 0) : fundIssuedBaseline,
+            actualExpenseAmount: totalDec.toNumber(),
+            hasComponentAllocation: true,
+          });
+          next.paymentSource = auto.paymentSource;
+          next.companyAdvanceAmount = roundFinancial(auto.companyAdvanceAmount, 2).toFixed(2);
+          next.personalMoneyAmount = roundFinancial(auto.personalMoneyAmount, 2).toFixed(2);
+        } else {
+          next.paymentSource = "COMPANY_ADVANCE";
           next.companyAdvanceAmount = "0.00";
-          next.personalMoneyAmount = totalDec.gt(0) ? totalDec.toFixed(2) : "0.00";
-        } else if (next.paymentSource === "SPLIT") {
-          if ("paymentSource" in patch && (!patch.companyAdvanceAmount && !patch.personalMoneyAmount)) {
-            next.companyAdvanceAmount = totalDec.gt(0) ? totalDec.toFixed(2) : "0.00";
-            next.personalMoneyAmount = "0.00";
-          } else if ("companyAdvanceAmount" in patch && !("personalMoneyAmount" in patch) && totalDec.gt(0)) {
-            const adv = roundFinancial(next.companyAdvanceAmount || 0, 2);
-            const rem = Decimal.max(0, roundFinancial(totalDec.minus(adv), 2));
-            next.personalMoneyAmount = rem.toFixed(2);
-          } else if ("personalMoneyAmount" in patch && !("companyAdvanceAmount" in patch) && totalDec.gt(0)) {
-            const pers = roundFinancial(next.personalMoneyAmount || 0, 2);
-            const rem = Decimal.max(0, roundFinancial(totalDec.minus(pers), 2));
-            next.companyAdvanceAmount = rem.toFixed(2);
-          }
+          next.personalMoneyAmount = "0.00";
         }
         return next;
       })
@@ -378,7 +402,11 @@ export function IouSettlementFormView({
       return;
     }
 
-    const wasApproved = isEditMode && existingSettlement?.status === "APPROVED";
+    const wasApproved =
+      isEditMode &&
+      ["APPROVED", "PARTIALLY_APPROVED"].includes(
+        String(existingSettlement?.status || "").toUpperCase()
+      );
     if (wasApproved && reapprovalReason.trim().length < 3) {
       setFormError("Editing an Approved settlement requires a re-approval reason (min 3 characters).");
       return;
@@ -547,7 +575,11 @@ export function IouSettlementFormView({
 
   if (isLoading) return <DashboardSkeleton cardCount={3} />;
 
-  const wasApproved = isEditMode && existingSettlement?.status === "APPROVED";
+  const wasApproved =
+    isEditMode &&
+    ["APPROVED", "PARTIALLY_APPROVED"].includes(
+      String(existingSettlement?.status || "").toUpperCase()
+    );
 
   return (
     <div className="space-y-5">
@@ -723,7 +755,7 @@ export function IouSettlementFormView({
                 </span>
               </div>
               <div>
-                <span className="text-[10px] font-semibold uppercase text-blue-700 block">Actual Advance Given</span>
+                <span className="text-[10px] font-semibold uppercase text-blue-700 block">Actual Fund Issued</span>
                 <span className="font-mono font-bold text-blue-800 block">
                   {formatCurrency(selectedIou.amountIssued, { showCurrencyPrefix: true })}
                 </span>
@@ -755,28 +787,31 @@ export function IouSettlementFormView({
                   .filter((l) => !l.isUnbudgeted && l.jobCostItemId === rc.jobCostItemId)
                   .reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
                 const cap = Number(rc.approvedAmount || rc.requestedAmount || 0);
-                const over = Math.max(0, Math.round((lineSpent - cap) * 100) / 100);
+                const issued = getComponentIssuedAmount(rc);
+                const reimb = Math.max(0, Math.round((lineSpent - issued) * 100) / 100);
                 return (
                   <div
                     key={rc.id}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] ${
-                      over > 0
-                        ? "bg-amber-50 border-amber-300 text-amber-950"
+                      reimb > 0
+                        ? "bg-rose-50 border-rose-300 text-rose-950"
                         : "bg-white border-slate-200 text-slate-700"
                     }`}
                   >
                     <span className="font-semibold">{rc.itemDescription}:</span>{" "}
-                    <span className="font-mono font-bold">
-                      Approved {formatCurrency(cap)}
+                    <span className="font-mono">
+                      Orig {formatCurrency(rc.estimatedTotalCost)} | Req{" "}
+                      {formatCurrency(rc.requestedAmount || 0)} | Appr {formatCurrency(cap)} |{" "}
+                      <strong className="text-blue-700">Issued {formatCurrency(issued)}</strong>
                     </span>
                     {lineSpent > 0 && (
                       <span className="font-mono ml-1.5">
-                        | Entered {formatCurrency(lineSpent)}
+                        | Actual {formatCurrency(lineSpent)}
                       </span>
                     )}
-                    {over > 0 && (
-                      <span className="ml-1.5 font-mono font-bold text-amber-700">
-                        (Overrun +{formatCurrency(over)} → Triggers Additional Approval on Submit)
+                    {reimb > 0 && (
+                      <span className="ml-1.5 font-mono font-bold text-rose-700">
+                        (Company Must Pay Employee – {formatCurrency(reimb, { showCurrencyPrefix: true })})
                       </span>
                     )}
                   </div>
@@ -928,38 +963,111 @@ export function IouSettlementFormView({
                       ))}
                     </select>
 
-                    {selectedJobItem && (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-lg bg-white border border-slate-200 text-[11px]">
-                        <div>
-                          <span className="text-slate-400 block">Original Budget</span>
-                          <span className="font-mono font-bold text-slate-800">
-                            {formatCurrency(selectedJobItem.originalAmount, { showCurrencyPrefix: true })}
-                          </span>
+                    {selectedJobItem && (() => {
+                      const rc = line.jobCostItemId ? requestedCompMap.get(line.jobCostItemId) : null;
+                      const origCompAmt = rc
+                        ? Number(rc.estimatedTotalCost || 0)
+                        : Number(selectedJobItem.originalAmount || 0);
+                      const reqIouAmt = rc
+                        ? Number(rc.requestedAmount || 0)
+                        : Number(selectedIou?.amountRequested || 0);
+                      const apprIouAmt = rc
+                        ? Number(rc.approvedAmount || 0)
+                        : Number(selectedIou?.amountApproved || 0);
+                      const actualFundIssuedAmt = getComponentIssuedAmount(rc);
+                      const actualExpAmt = roundFinancial(line.amount || 0, 2).toNumber();
+                      const calc = computeComponentAutoReimbursement({
+                        fundIssuedAmount: actualFundIssuedAmt,
+                        approvedIouAmount: apprIouAmt,
+                        actualExpenseAmount: actualExpAmt,
+                        hasComponentAllocation: true,
+                      });
+
+                      return (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-lg bg-white border border-slate-200 text-[11px]">
+                            <div>
+                              <span className="text-slate-400 block">Job Component Estimate</span>
+                              <span className="font-mono font-bold text-slate-800">
+                                {formatCurrency(origCompAmt, { showCurrencyPrefix: true })}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block">Supplier Invoiced</span>
+                              <span className="font-mono font-semibold text-blue-700">
+                                {formatCurrency(selectedJobItem.invoicedAmount, { showCurrencyPrefix: true })}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block">Prev. IOU Settled</span>
+                              <span className="font-mono font-semibold text-emerald-700">
+                                {formatCurrency(selectedJobItem.iouSettledAmount, { showCurrencyPrefix: true })}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block">Remaining Budget</span>
+                              <span
+                                className={`font-mono font-bold ${
+                                  selectedJobItem.remainingBudget < 0 ? "text-rose-700" : "text-slate-900"
+                                }`}
+                              >
+                                {formatCurrency(selectedJobItem.remainingBudget, { showCurrencyPrefix: true })}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-blue-50/60 border border-blue-200 p-3 space-y-2 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
+                              <span>
+                                Job: <strong className="font-mono text-slate-900">{selectedIou?.jobCode}</strong> —{" "}
+                                {selectedIou?.jobName} • Component: <strong>{line.componentName}</strong>
+                              </span>
+                              <span className="text-[10px] font-mono text-blue-700">
+                                Auto-calculated (Read-Only)
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-1">
+                              <div>
+                                <span className="text-slate-500 block">Original Component Amount</span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {formatCurrency(origCompAmt, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-slate-500 block">Requested IOU Amount</span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {formatCurrency(reqIouAmt, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-slate-500 block">Approved IOU Amount</span>
+                                <span className="font-mono font-bold text-slate-900">
+                                  {formatCurrency(apprIouAmt, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-blue-700 font-semibold block">Actual Fund Issued</span>
+                                <span className="font-mono font-bold text-blue-800">
+                                  {formatCurrency(actualFundIssuedAmt, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-slate-600 block">Actual Settlement Expense</span>
+                                <span className="font-mono font-bold text-slate-900">
+                                  {formatCurrency(actualExpAmt, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-rose-700 font-bold block">Employee Personal Contribution</span>
+                                <span className="font-mono font-extrabold text-rose-700">
+                                  {formatCurrency(calc.personalMoneyAmount, { showCurrencyPrefix: true })}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
                         </div>
-                        <div>
-                          <span className="text-slate-400 block">Supplier Invoiced</span>
-                          <span className="font-mono font-semibold text-blue-700">
-                            {formatCurrency(selectedJobItem.invoicedAmount, { showCurrencyPrefix: true })}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block">Prev. IOU Settled</span>
-                          <span className="font-mono font-semibold text-emerald-700">
-                            {formatCurrency(selectedJobItem.iouSettledAmount, { showCurrencyPrefix: true })}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block">Remaining Budget</span>
-                          <span
-                            className={`font-mono font-bold ${
-                              selectedJobItem.remainingBudget < 0 ? "text-rose-700" : "text-slate-900"
-                            }`}
-                          >
-                            {formatCurrency(selectedJobItem.remainingBudget, { showCurrencyPrefix: true })}
-                          </span>
-                        </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1122,77 +1230,78 @@ export function IouSettlementFormView({
                   </div>
                 </div>
 
-                {/* Payment Source Allocation (Company Advance vs Employee Personal Money) */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-lg bg-white border border-slate-200">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Payment Source <span className="text-rose-500">*</span>
-                    </label>
-                    <select
-                      value={line.paymentSource}
-                      onChange={(e) =>
-                        updateLine(line.clientLineKey, {
-                          paymentSource: e.target.value as DraftExpenseLine["paymentSource"],
-                        })
-                      }
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-900"
-                    >
-                      <option value="COMPANY_ADVANCE">Company Advance</option>
-                      {canRecordPersonal && (
-                        <>
-                          <option value="EMPLOYEE_PERSONAL">Employee Personal Money</option>
-                          <option value="SPLIT">Split (Company Advance + Personal Money)</option>
-                        </>
+                {/* Automatic Read-Only Reimbursement & Unused Fund Summary (No manual reimbursement selection) */}
+                {(() => {
+                  const rc =
+                    line.jobCostItemId && !line.isUnbudgeted
+                      ? requestedCompMap.get(line.jobCostItemId)
+                      : null;
+                  const issuedRef = getComponentIssuedAmount(rc);
+                  const actualVal = roundFinancial(line.amount || 0, 2).toNumber();
+                  const reimbAmt = roundFinancial(line.personalMoneyAmount || 0, 2).toNumber();
+                  const advUsed = roundFinancial(line.companyAdvanceAmount || 0, 2).toNumber();
+                  const unusedAmt =
+                    actualVal > 0 && actualVal < issuedRef
+                      ? Math.max(0, roundFinancial(issuedRef - actualVal, 2).toNumber())
+                      : 0;
+
+                  return (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                        <div>
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Company Advance Used (Read-Only)
+                          </span>
+                          <span className="font-mono font-bold text-blue-700 text-sm">
+                            {formatCurrency(advUsed, { showCurrencyPrefix: true })}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Employee Personal Contribution (Read-Only)
+                          </span>
+                          <span className="font-mono font-bold text-rose-700 text-sm">
+                            {formatCurrency(reimbAmt, { showCurrencyPrefix: true })}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Employee Reimbursement Payable (Read-Only)
+                          </span>
+                          <span className="font-mono font-extrabold text-rose-800 text-sm">
+                            {formatCurrency(reimbAmt, { showCurrencyPrefix: true })}
+                          </span>
+                        </div>
+                      </div>
+
+                      {reimbAmt > 0 && (
+                        <div className="rounded-lg border-2 border-rose-300 bg-rose-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="font-extrabold text-rose-900 flex items-center gap-2">
+                            <ShieldAlert className="h-4 w-4 text-rose-600 shrink-0" />
+                            <span>
+                              Company Must Pay Employee – {formatCurrency(reimbAmt, { showCurrencyPrefix: true })}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-medium text-rose-800">
+                            Auto-calculated (Actual Expense {formatCurrency(actualVal)} − Actual Fund Issued{" "}
+                            {formatCurrency(issuedRef)}). Released as Pending Reimbursement upon final approval.
+                          </span>
+                        </div>
                       )}
-                    </select>
-                  </div>
 
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      From Company Advance (LKR)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      disabled={line.paymentSource !== "SPLIT"}
-                      value={
-                        line.paymentSource === "EMPLOYEE_PERSONAL"
-                          ? "0.00"
-                          : line.paymentSource === "COMPANY_ADVANCE"
-                          ? line.amount || "0.00"
-                          : line.companyAdvanceAmount
-                      }
-                      onChange={(e) =>
-                        updateLine(line.clientLineKey, { companyAdvanceAmount: e.target.value })
-                      }
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 disabled:opacity-75 px-3 text-xs font-mono"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Employee Personal Money (LKR)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      disabled={line.paymentSource !== "SPLIT"}
-                      value={
-                        line.paymentSource === "COMPANY_ADVANCE"
-                          ? "0.00"
-                          : line.paymentSource === "EMPLOYEE_PERSONAL"
-                          ? line.amount || "0.00"
-                          : line.personalMoneyAmount
-                      }
-                      onChange={(e) =>
-                        updateLine(line.clientLineKey, { personalMoneyAmount: e.target.value })
-                      }
-                      className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 disabled:opacity-75 px-3 text-xs font-mono font-bold text-rose-700"
-                    />
-                  </div>
-                </div>
+                      {unusedAmt > 0 && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            <strong>Unused Company Fund – {formatCurrency(unusedAmt, { showCurrencyPrefix: true })}</strong>
+                          </span>
+                          <span>
+                            Handled via existing IOU Return / Refund process (Employee Reimbursement: LKR 0.00).
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Line Bill / Receipt Upload */}
                 {canUpload && !isEditMode && (
@@ -1319,16 +1428,30 @@ export function IouSettlementFormView({
             </span>
           </div>
           <div>
-            <span className="text-[11px] text-slate-500 block">Employee Personal Money</span>
+            <span className="text-[11px] text-slate-500 block">Employee Personal Contribution</span>
             <span className="text-base font-bold font-mono text-rose-700">
               {formatCurrency(previewTotals.employeePersonalContribution, { showCurrencyPrefix: true })}
             </span>
           </div>
-          <div>
-            <span className="text-[11px] text-slate-500 block">Reimbursement Payable</span>
-            <span className="text-base font-bold font-mono text-rose-700">
+          <div
+            className={
+              previewTotals.reimbursementPayable > 0
+                ? "rounded-lg bg-rose-50 border border-rose-300 px-2.5 py-1"
+                : ""
+            }
+          >
+            <span className="text-[11px] font-semibold text-rose-800 block">
+              Employee Reimbursement Payable
+            </span>
+            <span className="text-base font-extrabold font-mono text-rose-800 block">
               {formatCurrency(previewTotals.reimbursementPayable, { showCurrencyPrefix: true })}
             </span>
+            {previewTotals.reimbursementPayable > 0 && (
+              <span className="text-[10px] font-bold text-rose-700 block">
+                Company Must Pay Employee –{" "}
+                {formatCurrency(previewTotals.reimbursementPayable, { showCurrencyPrefix: true })}
+              </span>
+            )}
           </div>
           <div>
             <span className="text-[11px] text-slate-500 block">Unused Company Advance</span>

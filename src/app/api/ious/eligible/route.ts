@@ -64,6 +64,23 @@ export async function GET(req: NextRequest) {
       select: buildIouSelect(caps, {
         job: { select: { id: true, jobCode: true, name: true, clientName: true, status: true } },
         requestedBy: { select: { id: true, name: true, email: true } },
+        requestedComponents: {
+          orderBy: [{ itemNumber: "asc" }, { createdAt: "asc" }],
+          include: {
+            jobCostCategory: { select: { id: true, name: true } },
+            jobCostItem: {
+              select: {
+                id: true,
+                itemNumber: true,
+                description: true,
+                rcNrc: true,
+                quantity: true,
+                rate: true,
+                totalCost: true,
+              },
+            },
+          },
+        },
         settlements: {
           where: { deletedAt: null },
           select: buildIouSettlementSelect(caps, {

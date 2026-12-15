@@ -267,10 +267,31 @@ export function IousListView({
     []
   );
 
+  const totalJobComponentsCount = useMemo(
+    () => jobCategories.reduce((sum, c) => sum + (c.items?.length || 0), 0),
+    [jobCategories]
+  );
+
+  const componentOriginalAmountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const cat of jobCategories) {
+      for (const item of cat.items || []) {
+        map.set(item.id, Number(item.originalAmount || 0));
+      }
+    }
+    return map;
+  }, [jobCategories]);
+
   const handleSelectedCostItemsChange = (nextIds: string[]) => {
     setSelectedCostItemIds(nextIds);
-    // Pre-fill newly checked item with empty or 0 if not yet present; remove unchecked items cleanly
+    // Automatically retrieve original component amount from JobCostItem for newly selected items
     const nextAllocs: Record<string, string> = { ...componentAllocations };
+    for (const cid of nextIds) {
+      if (!nextAllocs[cid] || Number(nextAllocs[cid]) <= 0) {
+        const orig = componentOriginalAmountMap.get(cid) ?? 0;
+        if (orig > 0) nextAllocs[cid] = orig.toFixed(2);
+      }
+    }
     for (const existingKey of Object.keys(nextAllocs)) {
       if (!nextIds.includes(existingKey)) delete nextAllocs[existingKey];
     }
@@ -285,11 +306,6 @@ export function IousListView({
     setComponentAllocations(nextAllocs);
     recomputeAllocatedTotal(selectedCostItemIds, nextAllocs);
   };
-
-  const totalJobComponentsCount = useMemo(
-    () => jobCategories.reduce((sum, c) => sum + (c.items?.length || 0), 0),
-    [jobCategories]
-  );
 
   const openCreateModal = () => {
     const initialSelectedJobId =
@@ -898,6 +914,9 @@ export function IousListView({
             onChangeSelectedItemIds={handleSelectedCostItemsChange}
             componentAllocations={componentAllocations}
             onChangeComponentAllocation={handleComponentAllocationChange}
+            allowCustomAllocation={
+              currentRole?.toLowerCase() === "admin" || can("ious", "overrideAdvanceAmount")
+            }
             isLoading={isLoadingJobComponents}
             loadError={jobComponentsError}
           />

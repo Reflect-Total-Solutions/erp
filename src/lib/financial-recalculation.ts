@@ -2,6 +2,7 @@ import { getPrisma } from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import { Decimal } from "decimal.js";
 import { computeJobFinancialAnalysis } from "@/lib/job-financial-analysis";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 export interface JobFinancialSnapshot {
   jobId: string;
@@ -143,15 +144,20 @@ export async function recalculateJobFinances(
 
   let iouSettlementExpenses: any[] = [];
   if ((client as any).iouSettlementExpenseItem) {
-    iouSettlementExpenses = await (client as any).iouSettlementExpenseItem.findMany({
-      where: {
-        jobId,
-        status: "ACTIVE",
-        settlement: {
-          deletedAt: null,
-          status: "APPROVED",
-        },
+    const caps = await getDbSchemaCapabilities(client);
+    const whereClause: any = {
+      jobId,
+      status: "ACTIVE",
+      ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
+      settlement: {
+        deletedAt: null,
+        status: caps.hasItemLevelApprovals
+          ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+          : "APPROVED",
       },
+    };
+    iouSettlementExpenses = await (client as any).iouSettlementExpenseItem.findMany({
+      where: whereClause,
       select: {
         id: true,
         settlementId: true,
@@ -163,6 +169,7 @@ export async function recalculateJobFinances(
         expenseDate: true,
         amount: true,
         status: true,
+        ...(caps.hasItemLevelApprovals ? { approvalStatus: true } : {}),
         settlement: {
           select: {
             id: true,

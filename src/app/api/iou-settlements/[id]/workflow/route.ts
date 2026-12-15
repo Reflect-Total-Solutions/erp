@@ -17,6 +17,7 @@ import {
   getFinanceReimbursementUserIdsTx,
   recalculateIouFinancesTx,
   serializeIouSettlement,
+  syncAutoEmployeeReimbursementsOnSettlementApprovalTx,
 } from "@/lib/iou-helpers";
 import { syncSettlementAdditionalApprovalsTx } from "@/lib/additional-approval-helpers";
 import {
@@ -25,6 +26,12 @@ import {
   serializeApprovalWorkflow,
   startApprovalWorkflowTx,
 } from "@/lib/approval-engine";
+import {
+  buildFullIouSettlementDetailSelect,
+  assertSettlementReadyToFinalizeOrAdvanceStageTx,
+  rejectPendingAdditionalApprovalsForSettlementTx,
+  resetSettlementItemsApprovalForCycleTx,
+} from "@/lib/iou-settlement-item-approvals";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -184,6 +191,9 @@ export async function POST(
         nextStatus = "SUBMITTED";
         extraData.submittedById = session.userId;
         extraData.submittedAt = now;
+        extraData.approvedExpenseAmount = "0.00";
+        extraData.rejectedExpenseAmount = "0.00";
+        extraData.pendingExpenseAmount = totalDec.toFixed(2);
       } else if (action === "APPROVE") {
         if (prevStatus !== "SUBMITTED") {
           throw Object.assign(
@@ -217,10 +227,18 @@ export async function POST(
           );
         }
 
+        // Enforce individual expense-level decisions before advancing or finalizing settlement approval
+        const readiness = await assertSettlementReadyToFinalizeOrAdvanceStageTx(tx, id);
+        const approvedOnlyItems = caps.hasItemLevelApprovals
+          ? (settlement.items || []).filter(
+              (it: any) => String(it.approvalStatus || "PENDING").toUpperCase() === "APPROVED"
+            )
+          : settlement.items || [];
+
         // Re-check double-counting before posting to Job P&L
         const dupCheck = await checkIouExpenseDuplicateRisks({
           jobId: settlement.jobId,
-          items: (settlement.items || []).map((it: any) => ({
+          items: approvedOnlyItems.map((it: any) => ({
             rowNumber: it.rowNumber,
             receiptNumber: it.receiptNumber,
             vendorName: it.vendorName,
@@ -236,22 +254,13 @@ export async function POST(
           throw Object.assign(new Error(dupCheck.blockedError), { status: 409 });
         }
 
-        const pendingAddlCount = await (tx.additionalCostApproval as any).count({
-          where: { settlementId: id, status: "PENDING" },
-        });
-        if (pendingAddlCount > 0) {
-          throw Object.assign(
-            new Error(
-              `Cannot approve settlement ${settlement.settlementNumber}: ${pendingAddlCount} Additional Cost Approval overrun request(s) are still PENDING decision. Review them under Additional Approval first.`
-            ),
-            { status: 422 }
-          );
-        }
-
-        nextStatus = "APPROVED";
+        nextStatus = readiness.outcomeStatus;
         extraData.approvedById = session.userId;
         extraData.approvedAt = now;
         extraData.requiresReapproval = false;
+        extraData.approvedExpenseAmount = readiness.summary.approvedExpenseAmount.toFixed(2);
+        extraData.rejectedExpenseAmount = readiness.summary.rejectedExpenseAmount.toFixed(2);
+        extraData.pendingExpenseAmount = readiness.summary.pendingExpenseAmount.toFixed(2);
       } else if (action === "REJECT") {
         if (prevStatus !== "SUBMITTED") {
           throw Object.assign(
@@ -280,12 +289,33 @@ export async function POST(
           );
         }
         nextStatus = "DRAFT";
+        extraData.approvedExpenseAmount = "0.00";
+        extraData.rejectedExpenseAmount = "0.00";
+        extraData.pendingExpenseAmount = totalDec.toFixed(2);
       } else if (action === "CANCEL") {
         if (prevStatus === "CANCELLED") {
           throw Object.assign(new Error("This settlement is already cancelled."), { status: 400 });
         }
-        // Check if cancelling an approved settlement would invalidate already-paid reimbursements
-        if (prevStatus === "APPROVED") {
+        // Check if cancelling an approved/partially-approved settlement would invalidate already-paid reimbursements
+        if (prevStatus === "APPROVED" || prevStatus === "PARTIALLY_APPROVED") {
+          if (caps.hasEmployeeReimbursementPayments) {
+            const activeEmpPays = await (tx.employeeReimbursementPayment as any).count({
+              where: { settlementId: id, status: "ACTIVE" },
+            });
+            if (activeEmpPays > 0) {
+              throw Object.assign(
+                new Error(
+                  `Cannot cancel approved settlement ${settlement.settlementNumber}: ${activeEmpPays} active employee reimbursement payment(s) exist. Reverse those payment(s) first.`
+                ),
+                { status: 422 }
+              );
+            }
+          }
+          if (caps.hasEmployeeReimbursements) {
+            await (tx.employeeReimbursement as any).deleteMany({
+              where: { settlementId: id, paidAmount: { lte: 0 } },
+            });
+          }
           const paidReimbursements = (settlement.iou?.reimbursements || []).reduce(
             (s: Decimal, r: any) => s.plus(roundFinancial(r.amount, 2)),
             new Decimal(0)
@@ -296,12 +326,26 @@ export async function POST(
                 iouId: settlement.iouId,
                 id: { not: id },
                 deletedAt: null,
-                status: "APPROVED",
+                status: caps.hasItemLevelApprovals
+                  ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+                  : "APPROVED",
               },
-              select: { totalExpenseAmount: true },
+              select: {
+                totalExpenseAmount: true,
+                status: true,
+                ...(caps.hasItemLevelApprovals ? { approvedExpenseAmount: true } : {}),
+              },
             });
             const otherTotal = otherApproved.reduce(
-              (s: Decimal, os: any) => s.plus(roundFinancial(os.totalExpenseAmount, 2)),
+              (s: Decimal, os: any) =>
+                s.plus(
+                  roundFinancial(
+                    os.status === "PARTIALLY_APPROVED"
+                      ? os.approvedExpenseAmount ?? os.totalExpenseAmount
+                      : os.totalExpenseAmount,
+                    2
+                  )
+                ),
               new Decimal(0)
             );
             const issued = roundFinancial(settlement.iou?.amountIssued || 0, 2);
@@ -326,6 +370,17 @@ export async function POST(
         extraData.cancelledById = session.userId;
         extraData.cancelledAt = now;
         extraData.cancellationReason = trimmedReason;
+      }
+
+      if (action === "SUBMIT" || action === "RETURN_TO_DRAFT") {
+        await resetSettlementItemsApprovalForCycleTx(tx, {
+          settlementId: id,
+          actorUserId: session.userId,
+          reason:
+            action === "RETURN_TO_DRAFT"
+              ? trimmedNotes || trimmedReason || "Settlement returned to Draft."
+              : trimmedNotes || trimmedReason || "Settlement submitted for review.",
+        });
       }
 
       if (action === "SUBMIT") {
@@ -419,6 +474,25 @@ export async function POST(
         },
       });
 
+      // Automatic Employee Reimbursement generation (strictly after final APPROVED / PARTIALLY_APPROVED settlement)
+      if (
+        (nextStatus === "APPROVED" || nextStatus === "PARTIALLY_APPROVED") &&
+        caps.hasEmployeeReimbursements
+      ) {
+        await syncAutoEmployeeReimbursementsOnSettlementApprovalTx(tx, {
+          settlementId: id,
+          actorUserId: session.userId,
+          approvalDate: now,
+        });
+      } else if (nextStatus === "REJECTED") {
+        await rejectPendingAdditionalApprovalsForSettlementTx(tx, {
+          settlementId: id,
+          actorUserId: session.userId,
+          reason: trimmedReason,
+          decidedAt: now,
+        });
+      }
+
       // Authoritatively recalculate IOU balances/status AND Job P&L
       await recalculateIouFinancesTx(settlement.iouId, tx);
 
@@ -438,15 +512,21 @@ export async function POST(
         payableNum = Number(refreshedAmounts?.employeeReimbursementPayable || 0);
       }
 
-      if (nextStatus === "APPROVED" && payableNum > 0) {
+      if (
+        (nextStatus === "APPROVED" || nextStatus === "PARTIALLY_APPROVED") &&
+        payableNum > 0
+      ) {
         const financeUserIds = await getFinanceReimbursementUserIdsTx(tx);
         await dispatchEmployeeReimbursementNotificationsTx(tx, {
           userIds: [...financeUserIds, settlement.employeeId],
           type: "EMPLOYEE_REIMBURSEMENT_APPROVED",
           title: `Reimbursement Payable Approved — ${settlement.settlementNumber}`,
-          message: `Settlement ${settlement.settlementNumber} is approved with LKR ${payableNum.toFixed(
-            2
-          )} reimbursement payable to ${settlement.employee?.name || "Employee"}.`,
+          message: `Settlement ${settlement.settlementNumber} is ${nextStatus.replace(
+            "_",
+            " "
+          )} with LKR ${payableNum.toFixed(2)} reimbursement payable to ${
+            settlement.employee?.name || "Employee"
+          }.`,
           linkUrl: `/admin/employee-reimbursements`,
           dedupKeyPrefix: `ermb:approved:${id}:${payableNum.toFixed(2)}`,
           metadata: { settlementId: id, settlementNumber: settlement.settlementNumber, amountPayable: payableNum },
@@ -465,33 +545,7 @@ export async function POST(
 
       const finalSettlement = await (tx.iouSettlement as any).findUnique({
         where: { id },
-        select: buildIouSettlementSelect(caps, {
-          iou: {
-            select: {
-              id: true,
-              iouNumber: true,
-              amountIssued: true,
-              totalReturnedAmount: true,
-              remainingBalance: true,
-              reimbursementDue: true,
-              status: true,
-            },
-          },
-          job: { select: { id: true, jobCode: true, name: true, clientName: true } },
-          employee: { select: { id: true, name: true, email: true } },
-          approvedBy: { select: { id: true, name: true } },
-          submittedBy: { select: { id: true, name: true } },
-          rejectedBy: { select: { id: true, name: true } },
-          cancelledBy: { select: { id: true, name: true } },
-          items: {
-            orderBy: { rowNumber: "asc" },
-            select: buildIouSettlementItemSelect(caps, {
-              attachments: { where: { deletedAt: null } },
-            }),
-          },
-          attachments: { where: { deletedAt: null } },
-          auditLogs: { orderBy: { createdAt: "desc" }, include: { user: { select: { id: true, name: true } } } },
-        }),
+        select: buildFullIouSettlementDetailSelect(caps),
       });
       return { finalSettlement, dynWf };
     });

@@ -180,8 +180,84 @@ export function normalizeExpensePaymentSourceAllocation({
   };
 }
 
+export interface SettlementItemApprovalSummary {
+  totalSubmittedAmount: number;
+  approvedExpenseAmount: number;
+  rejectedExpenseAmount: number;
+  pendingExpenseAmount: number;
+  totalActiveCount: number;
+  pendingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+  derivedSettlementOutcome: "PENDING" | "APPROVED" | "PARTIALLY_APPROVED" | "REJECTED";
+}
+
+export function computeSettlementItemApprovalSummary(
+  items: Array<{
+    status?: string | null;
+    approvalStatus?: string | null;
+    amount?: unknown;
+  }> = [],
+  defaultItemApprovalStatus: "PENDING" | "APPROVED" = "PENDING"
+): SettlementItemApprovalSummary {
+  let submittedDec = new Decimal(0);
+  let approvedDec = new Decimal(0);
+  let rejectedDec = new Decimal(0);
+  let pendingDec = new Decimal(0);
+  let totalActiveCount = 0;
+  let pendingCount = 0;
+  let approvedCount = 0;
+  let rejectedCount = 0;
+
+  for (const it of items) {
+    if (!it || String(it.status || "ACTIVE").toUpperCase() !== "ACTIVE") continue;
+    totalActiveCount++;
+    const amt = roundFinancial(it.amount, 2);
+    submittedDec = submittedDec.plus(amt);
+
+    const appSt = String(it.approvalStatus || defaultItemApprovalStatus).toUpperCase();
+    if (appSt === "APPROVED") {
+      approvedCount++;
+      approvedDec = approvedDec.plus(amt);
+    } else if (appSt === "REJECTED") {
+      rejectedCount++;
+      rejectedDec = rejectedDec.plus(amt);
+    } else {
+      pendingCount++;
+      pendingDec = pendingDec.plus(amt);
+    }
+  }
+
+  let derivedSettlementOutcome: SettlementItemApprovalSummary["derivedSettlementOutcome"] =
+    "PENDING";
+  if (totalActiveCount > 0 && pendingCount === 0) {
+    if (approvedCount === totalActiveCount) {
+      derivedSettlementOutcome = "APPROVED";
+    } else if (rejectedCount === totalActiveCount) {
+      derivedSettlementOutcome = "REJECTED";
+    } else {
+      derivedSettlementOutcome = "PARTIALLY_APPROVED";
+    }
+  }
+
+  return {
+    totalSubmittedAmount: roundFinancial(submittedDec, 2).toNumber(),
+    approvedExpenseAmount: roundFinancial(approvedDec, 2).toNumber(),
+    rejectedExpenseAmount: roundFinancial(rejectedDec, 2).toNumber(),
+    pendingExpenseAmount: roundFinancial(pendingDec, 2).toNumber(),
+    totalActiveCount,
+    pendingCount,
+    approvedCount,
+    rejectedCount,
+    derivedSettlementOutcome,
+  };
+}
+
 export interface SettlementReimbursementSummary {
   totalExpenseAmount: number;
+  approvedExpenseAmount: number;
+  rejectedExpenseAmount: number;
+  pendingExpenseAmount: number;
   companyAdvanceUtilized: number;
   employeePersonalContribution: number;
   unusedCompanyAdvance: number;
@@ -194,15 +270,21 @@ export interface SettlementReimbursementSummary {
  * Authoritative settlement-level calculation for Company Advance Utilized,
  * Employee Personal Contribution, Unused Company Advance (never auto-converted
  * to personal contribution if negative), and Employee Reimbursement Payable.
+ * Respects individual expense-level approvals: finalized APPROVED / PARTIALLY_APPROVED
+ * settlements count strictly APPROVED active lines (never REJECTED or PENDING lines).
  */
 export function computeSettlementReimbursementSummary({
   iouAmountIssued,
+  settlementStatus,
   items = [],
   employeeReimbursementPayments = [],
+  directReimbursementCredits = [],
 }: {
   iouAmountIssued: unknown;
+  settlementStatus?: string | null;
   items?: Array<{
     status?: string | null;
+    approvalStatus?: string | null;
     amount?: unknown;
     paymentSource?: string | null;
     companyAdvanceAmount?: unknown;
@@ -212,8 +294,18 @@ export function computeSettlementReimbursementSummary({
     status?: string | null;
     amount?: unknown;
   }>;
+  directReimbursementCredits?: Array<{
+    status?: string | null;
+    amount?: unknown;
+  }>;
 }): SettlementReimbursementSummary {
   const issuedDec = roundFinancial(iouAmountIssued, 2);
+  const stUpper = settlementStatus ? String(settlementStatus).toUpperCase() : "";
+  const isFinalizedPositive = stUpper === "APPROVED" || stUpper === "PARTIALLY_APPROVED";
+  const defaultMissingStatus: "PENDING" | "APPROVED" =
+    !stUpper || isFinalizedPositive ? "APPROVED" : "PENDING";
+  const appSummary = computeSettlementItemApprovalSummary(items, defaultMissingStatus);
+
   let totalDec = new Decimal(0);
   let advDec = new Decimal(0);
   let persDec = new Decimal(0);
@@ -222,6 +314,19 @@ export function computeSettlementReimbursementSummary({
     if (!it || String(it.status || "ACTIVE").toUpperCase() !== "ACTIVE") continue;
     const amt = roundFinancial(it.amount, 2);
     totalDec = totalDec.plus(amt);
+
+    const explicitItemApproval =
+      it.approvalStatus !== undefined && it.approvalStatus !== null
+        ? String(it.approvalStatus).toUpperCase()
+        : null;
+
+    if (isFinalizedPositive) {
+      if (explicitItemApproval && explicitItemApproval !== "APPROVED") {
+        continue;
+      }
+    } else if (explicitItemApproval === "REJECTED") {
+      continue;
+    }
 
     const hasExplicitSplit =
       it.companyAdvanceAmount !== undefined &&
@@ -250,6 +355,12 @@ export function computeSettlementReimbursementSummary({
     if (!pay || String(pay.status || "").toUpperCase() !== "ACTIVE") continue;
     paidDec = paidDec.plus(roundFinancial(pay.amount, 2));
   }
+  for (const cred of directReimbursementCredits) {
+    if (!cred) continue;
+    const st = String(cred.status || "PAID").toUpperCase();
+    if (st !== "PAID" && st !== "ACTIVE") continue;
+    paidDec = paidDec.plus(roundFinancial(cred.amount, 2));
+  }
   paidDec = roundFinancial(paidDec, 2);
 
   const payableDec = Decimal.max(0, roundFinancial(persDec.minus(paidDec), 2));
@@ -267,6 +378,9 @@ export function computeSettlementReimbursementSummary({
 
   return {
     totalExpenseAmount: totalDec.toNumber(),
+    approvedExpenseAmount: appSummary.approvedExpenseAmount,
+    rejectedExpenseAmount: appSummary.rejectedExpenseAmount,
+    pendingExpenseAmount: appSummary.pendingExpenseAmount,
     companyAdvanceUtilized: advDec.toNumber(),
     employeePersonalContribution: persDec.toNumber(),
     unusedCompanyAdvance: unusedDec.toNumber(),
@@ -274,6 +388,104 @@ export function computeSettlementReimbursementSummary({
     employeeReimbursementPayable: payableDec.toNumber(),
     reimbursementStatus,
   };
+}
+
+/**
+ * Distributes PAID IOU-level direct `IouReimbursement` records across an IOU's approved
+ * settlements so that Channel A (`Pay Reimbursement` -> `IouReimbursement`) and Channel B
+ * (`EmployeeReimbursement` / `EmployeeReimbursementPayment`) stay 100% synchronized.
+ */
+export function allocateIouDirectReimbursementsAcrossSettlements({
+  iouAmountIssued,
+  settlements = [],
+  reimbursements = [],
+}: {
+  iouAmountIssued: unknown;
+  settlements?: Array<{
+    id: string;
+    createdAt?: Date | string | null;
+    status?: string | null;
+    deletedAt?: Date | string | null;
+    items?: Array<{
+      status?: string | null;
+      approvalStatus?: string | null;
+      amount?: unknown;
+      paymentSource?: string | null;
+      companyAdvanceAmount?: unknown;
+      personalMoneyAmount?: unknown;
+    }>;
+    employeeReimbursementPayments?: Array<{
+      status?: string | null;
+      amount?: unknown;
+    }>;
+  }>;
+  reimbursements?: Array<{
+    id?: string;
+    settlementId?: string | null;
+    status?: string | null;
+    amount?: unknown;
+  }>;
+}): Map<string, Array<{ status: "PAID"; amount: number }>> {
+  const creditsBySettlementId = new Map<string, Array<{ status: "PAID"; amount: number }>>();
+  const directBySettlementId = new Map<string, Array<{ status: "PAID"; amount: number }>>();
+  let unlinkedPoolDec = new Decimal(0);
+
+  for (const rmb of reimbursements) {
+    if (!rmb || String(rmb.status || "").toUpperCase() !== "PAID") continue;
+    const amtDec = roundFinancial(rmb.amount, 2);
+    if (amtDec.lte(0)) continue;
+    if (rmb.settlementId) {
+      const list = directBySettlementId.get(rmb.settlementId) || [];
+      list.push({ status: "PAID", amount: amtDec.toNumber() });
+      directBySettlementId.set(rmb.settlementId, list);
+      creditsBySettlementId.set(rmb.settlementId, [...list]);
+    } else {
+      unlinkedPoolDec = roundFinancial(unlinkedPoolDec.plus(amtDec), 2);
+    }
+  }
+
+  if (unlinkedPoolDec.lte(0)) {
+    return creditsBySettlementId;
+  }
+
+  const orderedApproved = settlements
+    .map((s, idx) => ({ s, idx }))
+    .filter(({ s }) => {
+      if (!s || s.deletedAt) return false;
+      const st = String(s.status || "").toUpperCase();
+      return st === "APPROVED" || st === "PARTIALLY_APPROVED";
+    })
+    .sort((a, b) => {
+      const ta = a.s.createdAt ? new Date(a.s.createdAt).getTime() : 0;
+      const tb = b.s.createdAt ? new Date(b.s.createdAt).getTime() : 0;
+      return ta !== tb ? ta - tb : a.idx - b.idx;
+    });
+
+  for (const { s } of orderedApproved) {
+    if (unlinkedPoolDec.lte(0)) break;
+    const existingDirect = directBySettlementId.get(s.id) || [];
+    const baseSummary = computeSettlementReimbursementSummary({
+      iouAmountIssued,
+      settlementStatus: s.status,
+      items: s.items || [],
+      employeeReimbursementPayments: s.employeeReimbursementPayments || [],
+      directReimbursementCredits: existingDirect,
+    });
+    const remainingPayable = roundFinancial(baseSummary.employeeReimbursementPayable, 2);
+    if (remainingPayable.lte(0)) continue;
+
+    const absorbed = Decimal.min(remainingPayable, unlinkedPoolDec);
+    if (absorbed.gt(0)) {
+      unlinkedPoolDec = roundFinancial(unlinkedPoolDec.minus(absorbed), 2);
+      const nextList = [
+        ...(creditsBySettlementId.get(s.id) || []),
+        { status: "PAID" as const, amount: absorbed.toNumber() },
+      ];
+      creditsBySettlementId.set(s.id, nextList);
+    }
+  }
+
+  return creditsBySettlementId;
 }
 
 export interface IouFinancialSummary {
@@ -321,8 +533,10 @@ export function computeIouFinancialSummary({
     status?: string | null;
     deletedAt?: Date | string | null;
     totalExpenseAmount?: unknown;
+    approvedExpenseAmount?: unknown;
     items?: Array<{
       status?: string | null;
+      approvalStatus?: string | null;
       amount?: unknown;
       paymentSource?: string | null;
       companyAdvanceAmount?: unknown;
@@ -345,6 +559,7 @@ export function computeIouFinancialSummary({
   for (const s of settlements) {
     if (!s || s.deletedAt) continue;
     const status = String(s.status || "").toUpperCase();
+    const isFinalizedPositive = status === "APPROVED" || status === "PARTIALLY_APPROVED";
 
     let lineSum = new Decimal(0);
     let lineExplicitAdv = new Decimal(0);
@@ -354,6 +569,16 @@ export function computeIouFinancialSummary({
     if (Array.isArray(s.items)) {
       for (const it of s.items) {
         if (!it || String(it.status || "ACTIVE").toUpperCase() !== "ACTIVE") continue;
+        const itemAppSt =
+          it.approvalStatus !== undefined && it.approvalStatus !== null
+            ? String(it.approvalStatus).toUpperCase()
+            : null;
+        if (isFinalizedPositive) {
+          if (itemAppSt && itemAppSt !== "APPROVED") continue;
+        } else if (status === "SUBMITTED") {
+          if (itemAppSt === "REJECTED") continue;
+        }
+
         const amt = toDecimal(it.amount);
         lineSum = lineSum.plus(amt);
 
@@ -380,14 +605,18 @@ export function computeIouFinancialSummary({
         }
       }
     } else {
-      const fallbackAmt = toDecimal(s.totalExpenseAmount);
+      const fallbackAmt = toDecimal(
+        status === "PARTIALLY_APPROVED"
+          ? s.approvedExpenseAmount ?? s.totalExpenseAmount
+          : s.totalExpenseAmount
+      );
       lineSum = fallbackAmt;
       lineLegacyUnsplit = fallbackAmt;
     }
 
     const roundedLineSum = roundFinancial(lineSum, 2);
 
-    if (status === "APPROVED") {
+    if (isFinalizedPositive) {
       settledDec = settledDec.plus(roundedLineSum);
       explicitAdvDec = explicitAdvDec.plus(roundFinancial(lineExplicitAdv, 2));
       explicitPersDec = explicitPersDec.plus(roundFinancial(lineExplicitPers, 2));
@@ -540,9 +769,10 @@ export function canTransitionIouStatus(from: string, to: string): boolean {
 
 export const VALID_SETTLEMENT_TRANSITIONS: Record<string, string[]> = {
   DRAFT: ["SUBMITTED", "CANCELLED"],
-  SUBMITTED: ["APPROVED", "REJECTED", "DRAFT", "CANCELLED"],
+  SUBMITTED: ["APPROVED", "PARTIALLY_APPROVED", "REJECTED", "DRAFT", "CANCELLED"],
   REJECTED: ["DRAFT", "SUBMITTED", "CANCELLED"],
   APPROVED: ["SUBMITTED", "CANCELLED"], // SUBMITTED when edited after approval (re-approval), CANCELLED with reversal reason
+  PARTIALLY_APPROVED: ["SUBMITTED", "CANCELLED"], // SUBMITTED when edited after approval (re-approval), CANCELLED with reversal reason
   CANCELLED: [],
 };
 
@@ -626,5 +856,138 @@ export function validateSelectedJobComponentIds<T extends JobCostItemValidationR
     valid: true,
     items: resolved,
     totalEstimatedCost: roundFinancial(totalEstDec, 2).toNumber(),
+  };
+}
+
+export interface ComponentAutoReimbursementResult {
+  approvedIouAmount: number;
+  fundIssuedAmount: number;
+  actualExpenseAmount: number;
+  reimbursementAmount: number;
+  companyAdvanceAmount: number;
+  personalMoneyAmount: number;
+  unusedCompanyAdvance: number;
+  paymentSource: "COMPANY_ADVANCE" | "EMPLOYEE_PERSONAL" | "SPLIT";
+}
+
+/**
+ * Computes automatic employee reimbursement for a settlement expense line strictly
+ * using Actual Fund Issued as the calculation reference:
+ *
+ *   Employee Personal Contribution = max(0, Actual Expense Amount - Actual Fund Issued)
+ *   Employee Reimbursement Payable = max(0, Actual Expense Amount - Actual Fund Issued)
+ *
+ * Never uses Original Component Amount or Requested IOU Amount (and never falls back
+ * to Approved Amount when Actual Fund Issued is available).
+ */
+export function computeComponentAutoReimbursement({
+  fundIssuedAmount,
+  approvedIouAmount,
+  actualExpenseAmount,
+  hasComponentAllocation = true,
+  advanceOverrideActive = false,
+  explicitPaymentSource,
+  explicitCompanyAdvance,
+  explicitPersonalMoney,
+}: {
+  fundIssuedAmount?: unknown;
+  approvedIouAmount?: unknown;
+  actualExpenseAmount: unknown;
+  hasComponentAllocation?: boolean;
+  advanceOverrideActive?: boolean;
+  explicitPaymentSource?: string | null;
+  explicitCompanyAdvance?: unknown;
+  explicitPersonalMoney?: unknown;
+}): ComponentAutoReimbursementResult {
+  const approvedDec = Decimal.max(0, roundFinancial(approvedIouAmount ?? 0, 2));
+  const hasFundIssued = fundIssuedAmount !== undefined && fundIssuedAmount !== null;
+  const baselineDec = hasFundIssued
+    ? Decimal.max(0, roundFinancial(fundIssuedAmount, 2))
+    : approvedDec;
+  const actualDec = Decimal.max(0, roundFinancial(actualExpenseAmount ?? 0, 2));
+
+  // Explicit advance override / adhoc split mode (only when no component allocation restricts it)
+  const src = String(explicitPaymentSource || "COMPANY_ADVANCE").trim().toUpperCase();
+  const hasExplicitPersonalSplit =
+    (src === "SPLIT" || src === "EMPLOYEE_PERSONAL") &&
+    explicitPersonalMoney !== undefined &&
+    explicitPersonalMoney !== null;
+
+  if ((!hasComponentAllocation || advanceOverrideActive) && hasExplicitPersonalSplit) {
+    const split = normalizeExpensePaymentSourceAllocation({
+      amount: actualDec.toNumber(),
+      paymentSource: src,
+      companyAdvanceAmount: explicitCompanyAdvance,
+      personalMoneyAmount: explicitPersonalMoney,
+    });
+    if (split.valid) {
+      return {
+        approvedIouAmount: approvedDec.toNumber(),
+        fundIssuedAmount: baselineDec.toNumber(),
+        actualExpenseAmount: actualDec.toNumber(),
+        reimbursementAmount: split.personalMoneyAmount.toNumber(),
+        companyAdvanceAmount: split.companyAdvanceAmount.toNumber(),
+        personalMoneyAmount: split.personalMoneyAmount.toNumber(),
+        unusedCompanyAdvance: Decimal.max(
+          0,
+          roundFinancial(baselineDec.minus(split.companyAdvanceAmount), 2)
+        ).toNumber(),
+        paymentSource: split.paymentSource,
+      };
+    }
+  }
+
+  // Standard formula: Reimbursement = MAX(0, Actual Settlement Expense - Actual Fund Issued)
+  if (hasComponentAllocation || hasFundIssued) {
+    const excessDec = Decimal.max(0, roundFinancial(actualDec.minus(baselineDec), 2));
+    const advanceUsedDec = Decimal.min(actualDec, roundFinancial(actualDec.minus(excessDec), 2));
+    const unusedDec = Decimal.max(0, roundFinancial(baselineDec.minus(advanceUsedDec), 2));
+    const derivedSource: "COMPANY_ADVANCE" | "EMPLOYEE_PERSONAL" | "SPLIT" = excessDec.lte(0)
+      ? "COMPANY_ADVANCE"
+      : advanceUsedDec.gt(0)
+      ? "SPLIT"
+      : "EMPLOYEE_PERSONAL";
+
+    return {
+      approvedIouAmount: approvedDec.toNumber(),
+      fundIssuedAmount: baselineDec.toNumber(),
+      actualExpenseAmount: actualDec.toNumber(),
+      reimbursementAmount: excessDec.toNumber(),
+      companyAdvanceAmount: advanceUsedDec.toNumber(),
+      personalMoneyAmount: excessDec.toNumber(),
+      unusedCompanyAdvance: unusedDec.toNumber(),
+      paymentSource: derivedSource,
+    };
+  }
+
+  // Fallback for unallocated lines without fund reference
+  const fallback = normalizeExpensePaymentSourceAllocation({
+    amount: actualDec.toNumber(),
+    paymentSource: src,
+    companyAdvanceAmount: explicitCompanyAdvance,
+    personalMoneyAmount: explicitPersonalMoney,
+  });
+  if (fallback.valid) {
+    return {
+      approvedIouAmount: approvedDec.toNumber(),
+      fundIssuedAmount: baselineDec.toNumber(),
+      actualExpenseAmount: actualDec.toNumber(),
+      reimbursementAmount: fallback.personalMoneyAmount.toNumber(),
+      companyAdvanceAmount: fallback.companyAdvanceAmount.toNumber(),
+      personalMoneyAmount: fallback.personalMoneyAmount.toNumber(),
+      unusedCompanyAdvance: 0,
+      paymentSource: fallback.paymentSource,
+    };
+  }
+
+  return {
+    approvedIouAmount: approvedDec.toNumber(),
+    fundIssuedAmount: baselineDec.toNumber(),
+    actualExpenseAmount: actualDec.toNumber(),
+    reimbursementAmount: 0,
+    companyAdvanceAmount: actualDec.toNumber(),
+    personalMoneyAmount: 0,
+    unusedCompanyAdvance: 0,
+    paymentSource: "COMPANY_ADVANCE",
   };
 }

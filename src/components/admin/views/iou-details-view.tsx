@@ -77,6 +77,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
   const [wfAmountApproved, setWfAmountApproved] = useState("");
   const [wfCompApprovedMap, setWfCompApprovedMap] = useState<Record<string, string>>({});
   const [wfAmountIssued, setWfAmountIssued] = useState("");
+  const [wfCompIssuedMap, setWfCompIssuedMap] = useState<Record<string, string>>({});
   const [wfAdvanceOverrideReason, setWfAdvanceOverrideReason] = useState("");
   const [wfIssueMethod, setWfIssueMethod] = useState("Cash");
   const [wfIssueRef, setWfIssueRef] = useState("");
@@ -153,6 +154,19 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
       compMap[rc.jobCostItemId] = baseline.toFixed(2);
     }
     setWfCompApprovedMap(compMap);
+    const issuedMap: Record<string, string> = {};
+    for (const rc of iou.requestedComponents || []) {
+      const baseline =
+        Number(rc.approvedAmount || 0) > 0
+          ? Number(rc.approvedAmount)
+          : Number(rc.requestedAmount || 0) > 0
+          ? Number(rc.requestedAmount)
+          : (iou.requestedComponents?.length || 0) === 1
+          ? Number(iou.amountApproved || iou.amountRequested || 0)
+          : 0;
+      issuedMap[rc.jobCostItemId] = baseline.toFixed(2);
+    }
+    setWfCompIssuedMap(issuedMap);
     setWfAmountIssued(String(iou.amountApproved || iou.amountRequested || 0));
     setWfAdvanceOverrideReason(iou.advanceOverrideReason || "");
     setWfIssueMethod("Cash");
@@ -187,6 +201,13 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
       }
       if (workflowModal === "ISSUE") {
         payload.amountIssued = Number(wfAmountIssued);
+        const comps = iou.requestedComponents || [];
+        if (comps.length > 0) {
+          payload.componentIssuedAmounts = comps.map((rc) => ({
+            jobCostItemId: rc.jobCostItemId,
+            issuedAmount: Math.max(0, Number(wfCompIssuedMap[rc.jobCostItemId] || 0)),
+          }));
+        }
         payload.issueMethod = wfIssueMethod;
         payload.issueReference = wfIssueRef.trim() || undefined;
         payload.issueDate = wfIssueDate;
@@ -537,24 +558,43 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
             </button>
           )}
 
-          {canRecordReimbursement && iou.reimbursementDue > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setRmbAmount(String(iou.reimbursementDue));
-                setRmbDate(new Date().toISOString().split("T")[0]);
-                setRmbMethod("Bank Transfer");
-                setRmbRef("");
-                setRmbNotes("");
-                setRmbFile(null);
-                setIsReimburseOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-semibold text-rose-700 cursor-pointer"
-            >
-              <DollarSign className="h-3.5 w-3.5" />
-              <span>Pay Reimbursement</span>
-            </button>
-          )}
+          {canRecordReimbursement &&
+            (iou.reimbursementDue > 0 ||
+              (iou.totalReimbursedAmount || 0) > 0 ||
+              (iou.employeePersonalContribution || 0) > 0 ||
+              (iou.reimbursements?.length || 0) > 0 ||
+              (iou.employeeReimbursementPayments?.length || 0) > 0) && (() => {
+              const isReimbursementPaid = (iou.reimbursementDue || 0) <= 0;
+              return (
+                <button
+                  type="button"
+                  disabled={isReimbursementPaid || busyAction}
+                  title={
+                    isReimbursementPaid
+                      ? "Reimbursement has already been paid in full"
+                      : "Pay remaining employee reimbursement"
+                  }
+                  onClick={() => {
+                    if (isReimbursementPaid || busyAction) return;
+                    setRmbAmount(String(iou.reimbursementDue));
+                    setRmbDate(new Date().toISOString().split("T")[0]);
+                    setRmbMethod("Bank Transfer");
+                    setRmbRef("");
+                    setRmbNotes("");
+                    setRmbFile(null);
+                    setIsReimburseOpen(true);
+                  }}
+                  className={
+                    isReimbursementPaid
+                      ? "inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-400 cursor-not-allowed opacity-75"
+                      : "inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-semibold text-rose-700 cursor-pointer"
+                  }
+                >
+                  <DollarSign className="h-3.5 w-3.5" />
+                  <span>{isReimbursementPaid ? "Reimbursement Paid" : "Pay Reimbursement"}</span>
+                </button>
+              );
+            })()}
 
           {canCancel && ["DRAFT", "SUBMITTED", "REJECTED", "APPROVED", "ISSUED"].includes(st) && (
             <button
@@ -711,6 +751,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                       <th className="px-3 py-2 text-right">Est. Total</th>
                       <th className="px-3 py-2 text-right">Requested IOU</th>
                       <th className="px-3 py-2 text-right">Approved IOU</th>
+                      <th className="px-3 py-2 text-right">Fund Issued</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -744,6 +785,9 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                         </td>
                         <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700">
                           {comp.approvedAmount > 0 ? formatCurrency(comp.approvedAmount) : "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-bold text-indigo-700">
+                          {(comp.issuedAmount || 0) > 0 ? formatCurrency(comp.issuedAmount || 0) : "—"}
                         </td>
                       </tr>
                     ))}
@@ -968,10 +1012,13 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <h4 className="text-xs font-bold uppercase text-slate-700">
-                Employee Reimbursements ({iou.reimbursements?.length || 0})
+                Employee Reimbursements (
+                {(iou.reimbursements?.length || 0) + (iou.employeeReimbursementPayments?.length || 0)}
+                )
               </h4>
             </div>
-            {(iou.reimbursements || []).length === 0 ? (
+            {(iou.reimbursements || []).length === 0 &&
+            (iou.employeeReimbursementPayments || []).length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400">
                 No reimbursements recorded for this IOU.
               </div>
@@ -991,7 +1038,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {(iou.reimbursements || []).map((rmb) => (
-                      <tr key={rmb.id}>
+                      <tr key={`rmb-${rmb.id}`}>
                         <td className="px-4 py-2.5 font-mono font-bold text-slate-900">
                           {rmb.reimbursementNumber}
                         </td>
@@ -1025,6 +1072,59 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                                   rmb.attachmentName || "reimbursement-proof",
                                   rmb.attachmentSize || undefined,
                                   rmb.reimbursementNumber
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-blue-600 hover:underline font-semibold cursor-pointer"
+                            >
+                              <Eye className="h-3 w-3" />
+                              <span>View Proof</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {(iou.employeeReimbursementPayments || []).map((ep) => (
+                      <tr key={`ep-${ep.id}`}>
+                        <td className="px-4 py-2.5 font-mono font-bold text-slate-900">
+                          {ep.paymentNumber}
+                          {ep.reimbursementNumber && (
+                            <span className="block text-[10px] font-normal text-slate-400">
+                              {ep.reimbursementNumber}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-slate-600">
+                          {ep.paymentDate || "—"}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span className="font-medium text-slate-800">
+                            {ep.paymentMethod || "—"}
+                          </span>
+                          {ep.referenceNumber && (
+                            <span className="block text-[10px] font-mono text-slate-400">
+                              Ref: {ep.referenceNumber}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">{ep.createdByName || "—"}</td>
+                        <td className="px-4 py-2.5 text-right font-mono font-bold text-emerald-700">
+                          {formatCurrency(ep.amount, { showCurrencyPrefix: true })}
+                        </td>
+                        <td className="px-4 py-2.5 text-center">
+                          <StatusBadge status={ep.status === "ACTIVE" ? "PAID" : ep.status} />
+                        </td>
+                        <td className="px-4 py-2.5">
+                          {ep.hasAttachment && ep.attachmentUrl ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handlePreviewAttachment(
+                                  ep.attachmentUrl!,
+                                  ep.attachmentName || "reimbursement-receipt",
+                                  ep.attachmentSize || undefined,
+                                  ep.paymentNumber
                                 )
                               }
                               className="inline-flex items-center gap-1 text-blue-600 hover:underline font-semibold cursor-pointer"
@@ -1219,6 +1319,42 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
 
           {workflowModal === "ISSUE" && (
             <>
+              {(iou.requestedComponents || []).length > 0 && (
+                <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-2.5 space-y-2 max-h-48 overflow-y-auto">
+                  <p className="text-[11px] font-bold text-indigo-950">
+                    Component-Wise Actual Fund Issued (Reimbursement Baseline)
+                  </p>
+                  {(iou.requestedComponents || []).map((rc) => (
+                    <div key={rc.id} className="flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-medium text-slate-800 block truncate">
+                          {rc.itemDescription}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          Orig: {formatCurrency(rc.estimatedTotalCost)} • Approved:{" "}
+                          {formatCurrency(rc.approvedAmount || 0)}
+                        </span>
+                      </div>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={wfCompIssuedMap[rc.jobCostItemId] ?? "0"}
+                        onChange={(e) => {
+                          const next = { ...wfCompIssuedMap, [rc.jobCostItemId]: e.target.value };
+                          setWfCompIssuedMap(next);
+                          const total = Object.values(next).reduce(
+                            (sum, v) => sum + (Number.isFinite(Number(v)) ? Number(v) : 0),
+                            0
+                          );
+                          setWfAmountIssued((Math.round(total * 100) / 100).toFixed(2));
+                        }}
+                        className="h-8 w-28 rounded border border-indigo-300 bg-white px-2 text-right font-mono text-xs"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1229,7 +1365,7 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
                     step="0.01"
                     value={wfAmountIssued}
                     onChange={(e) => setWfAmountIssued(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-slate-200 px-3 text-xs font-mono"
+                    className="h-9 w-full rounded-lg border border-slate-200 px-3 text-xs font-mono font-bold"
                   />
                 </div>
                 <div>
@@ -1554,11 +1690,11 @@ export function IouDetailsView({ iouId }: { iouId: string }) {
             </button>
             <button
               type="button"
-              disabled={busyAction}
+              disabled={busyAction || (iou.reimbursementDue || 0) <= 0}
               onClick={() => void handleRecordReimbursement()}
-              className="h-9 px-4 rounded-lg bg-emerald-600 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              className="h-9 px-4 rounded-lg bg-emerald-600 text-xs font-semibold text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Record Paid Reimbursement
+              {(iou.reimbursementDue || 0) <= 0 ? "Already Paid" : "Record Paid Reimbursement"}
             </button>
           </div>
         </div>

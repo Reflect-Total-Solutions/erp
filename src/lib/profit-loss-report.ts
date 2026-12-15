@@ -3,6 +3,7 @@ import { Decimal, roundFinancial } from "@/lib/financial";
 import { checkSessionPermission } from "@/lib/permissions";
 import { buildRecordVisibilityFilter } from "@/lib/data-visibility";
 import { computeJobFinancialAnalysis } from "@/lib/job-financial-analysis";
+import { getDbSchemaCapabilities } from "@/lib/db-schema-compat";
 
 export interface ProfitLossFilterParams {
   search?: string;
@@ -290,6 +291,7 @@ export async function generateProfitLossReport(
   const iouExpensesByJob = new Map<string, any[]>();
   const overrunApprovalsByJob = new Map<string, any[]>();
   if (jobIds.length > 0) {
+    const caps = await getDbSchemaCapabilities(prisma);
     const [expenseRows, iouExpenseRows, overrunRows] = await Promise.all([
       (prisma as any).jobAdditionalExpense
         ? (prisma as any).jobAdditionalExpense.findMany({
@@ -309,9 +311,12 @@ export async function generateProfitLossReport(
             where: {
               jobId: { in: jobIds },
               status: "ACTIVE",
+              ...(caps.hasItemLevelApprovals ? { approvalStatus: "APPROVED" } : {}),
               settlement: {
                 deletedAt: null,
-                status: "APPROVED",
+                status: caps.hasItemLevelApprovals
+                  ? { in: ["APPROVED", "PARTIALLY_APPROVED"] }
+                  : "APPROVED",
               },
             },
             orderBy: { expenseDate: "desc" },
@@ -327,6 +332,7 @@ export async function generateProfitLossReport(
               expenseDate: true,
               amount: true,
               status: true,
+              ...(caps.hasItemLevelApprovals ? { approvalStatus: true } : {}),
               settlement: {
                 select: {
                   id: true,
