@@ -23,7 +23,7 @@ import {
 import { computeJobFinancialAnalysis } from "../src/lib/job-financial-analysis";
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_MODULES } from "../src/lib/permissions";
 import { iouSettlementLineInputSchema } from "../src/lib/validations/iou";
-import { serializeIou, serializeIouSettlement } from "../src/lib/iou-helpers";
+import { hydrateUserEmployeeCodes, resolveEmployeeCode, serializeIou, serializeIouSettlement } from "../src/lib/iou-helpers";
 import {
   buildIouSelect,
   buildIouSettlementItemSelect,
@@ -378,6 +378,7 @@ test("Schema compatibility builders strip un-migrated columns/relations when liv
     hasCompIssuedAmount: false,
     hasReimbFundIssued: false,
     hasItemLevelApprovals: false,
+    hasUserEmployeeCode: false,
   };
   const iouSel = buildIouSelect(legacyCaps, { employeeReimbursementPayments: true });
   assert.equal("advanceOverrideReason" in iouSel, false);
@@ -674,4 +675,52 @@ test("Bidirectional reimbursement payment sync disables duplicate Pay Reimbursem
   assert.equal(directSettlementView.reimbursementPaidAmount, 200);
   assert.equal(directSettlementView.employeeReimbursementPayable, 0);
   assert.equal(directSettlementView.reimbursementStatus, "PAID");
+});
+
+test("hydrateUserEmployeeCodes preserves employeeCode from users.employee_code when available and falls back safely when absent", async () => {
+  const recWithoutColumn: any = {
+    employee: { id: "user_abc123456", name: "Alice" },
+  };
+  await hydrateUserEmployeeCodes(
+    {
+      $queryRaw: async () => [{ id: "user_abc123456", employeeCode: "EMP-CUSTOM-99" }],
+    },
+    {
+      hasIouExt: true,
+      hasSettlementExt: true,
+      hasItemPaymentSource: true,
+      hasPoComponentLocks: true,
+      hasEmployeeReimbursementPayments: true,
+      hasEmployeeReimbursements: true,
+      hasCompIssuedAmount: true,
+      hasReimbFundIssued: true,
+      hasItemLevelApprovals: true,
+      hasUserEmployeeCode: false,
+    },
+    recWithoutColumn
+  );
+  assert.equal(resolveEmployeeCode(recWithoutColumn.employee), "EMP-123456");
+
+  const recWithColumn: any = {
+    employee: { id: "user_abc123456", name: "Alice" },
+  };
+  await hydrateUserEmployeeCodes(
+    {
+      $queryRaw: async () => [{ id: "user_abc123456", employeeCode: "EMP-CUSTOM-99" }],
+    },
+    {
+      hasIouExt: true,
+      hasSettlementExt: true,
+      hasItemPaymentSource: true,
+      hasPoComponentLocks: true,
+      hasEmployeeReimbursementPayments: true,
+      hasEmployeeReimbursements: true,
+      hasCompIssuedAmount: true,
+      hasReimbFundIssued: true,
+      hasItemLevelApprovals: true,
+      hasUserEmployeeCode: true,
+    },
+    recWithColumn
+  );
+  assert.equal(resolveEmployeeCode(recWithColumn.employee), "EMP-CUSTOM-99");
 });

@@ -119,6 +119,60 @@ export function resolveEmployeeCode(employee?: { id?: string | null; employeeCod
 }
 
 /**
+ * Safely hydrates `employeeCode` from `users.employee_code` when that column exists
+ * in the active database (e.g. migrated local DBs), without triggering Prisma errors on
+ * environments where `users.employee_code` is absent (e.g. production Neon).
+ */
+export async function hydrateUserEmployeeCodes(
+  client: any,
+  caps: DbSchemaCapabilities,
+  ...roots: any[]
+): Promise<void> {
+  if (!caps?.hasUserEmployeeCode || typeof client?.$queryRaw !== "function") return;
+
+  const userObjects: any[] = [];
+  const collect = (node: any) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item);
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (node.employee && typeof node.employee === "object" && node.employee.id) {
+      userObjects.push(node.employee);
+    }
+    if (node.requestedBy && typeof node.requestedBy === "object" && node.requestedBy.id) {
+      userObjects.push(node.requestedBy);
+    }
+    if (Array.isArray(node.payments)) collect(node.payments);
+    if (Array.isArray(node.employeeReimbursements)) collect(node.employeeReimbursements);
+    if (Array.isArray(node.employeeReimbursementPayments)) {
+      collect(node.employeeReimbursementPayments);
+    }
+    if (node.iou && typeof node.iou === "object") collect(node.iou);
+    if (node.settlement && typeof node.settlement === "object") collect(node.settlement);
+  };
+
+  for (const r of roots) collect(r);
+  const ids = Array.from(new Set(userObjects.map((u) => u.id).filter(Boolean)));
+  if (ids.length === 0) return;
+
+  try {
+    const codeRows: Array<{ id: string; employeeCode: string | null }> = await client.$queryRaw(
+      Prisma.sql`SELECT id, employee_code AS "employeeCode" FROM "users" WHERE id IN (${Prisma.join(ids)})`
+    );
+    const codeById = new Map(codeRows.map((r) => [r.id, r.employeeCode]));
+    for (const u of userObjects) {
+      if (codeById.has(u.id)) {
+        u.employeeCode = codeById.get(u.id) ?? null;
+      }
+    }
+  } catch (err) {
+    console.warn("hydrateUserEmployeeCodes skipped:", err);
+  }
+}
+
+/**
  * Finds active Admin/Finance users allowed to record employee reimbursement payments.
  */
 export async function getFinanceReimbursementUserIdsTx(

@@ -7,6 +7,7 @@ import { employeeReimbursementPaymentReverseSchema } from "@/lib/validations/iou
 import {
   dispatchEmployeeReimbursementNotificationsTx,
   getFinanceReimbursementUserIdsTx,
+  hydrateUserEmployeeCodes,
   recalculateIouFinancesTx,
   serializeIouSettlement,
 } from "@/lib/iou-helpers";
@@ -139,11 +140,11 @@ export async function POST(
                     iou: { select: { id: true, iouNumber: true } },
                     job: { select: { id: true, jobCode: true, name: true, clientName: true } },
                     jobCostCategory: { select: { id: true, name: true } },
-                    employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                    employee: { select: { id: true, name: true, email: true } },
                     payments: {
                       orderBy: { paymentDate: "desc" },
                       include: {
-                        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                        employee: { select: { id: true, name: true, email: true } },
                         createdBy: { select: { id: true, name: true } },
                         reversedBy: { select: { id: true, name: true } },
                       },
@@ -190,6 +191,8 @@ export async function POST(
         dedupKeyPrefix: `ermb:reversed:${paymentId}`,
         metadata: { paymentId, paymentNumber: existing.paymentNumber, settlementId: existing.settlementId },
       });
+
+      await hydrateUserEmployeeCodes(tx, caps, postSettlement);
 
       return { existing, postSettlement };
     });

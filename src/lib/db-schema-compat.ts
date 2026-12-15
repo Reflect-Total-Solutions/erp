@@ -16,6 +16,7 @@ export interface DbSchemaCapabilities {
   hasCompIssuedAmount: boolean;
   hasReimbFundIssued: boolean;
   hasItemLevelApprovals: boolean;
+  hasUserEmployeeCode: boolean;
 }
 
 const FULL_CAPABILITIES: DbSchemaCapabilities = {
@@ -28,6 +29,7 @@ const FULL_CAPABILITIES: DbSchemaCapabilities = {
   hasCompIssuedAmount: true,
   hasReimbFundIssued: true,
   hasItemLevelApprovals: true,
+  hasUserEmployeeCode: true,
 };
 
 const g = globalThis as unknown as {
@@ -111,7 +113,11 @@ export async function getDbSchemaCapabilities(client: any): Promise<DbSchemaCapa
         EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'iou_settlement_expense_items' AND column_name = 'approval_status'
-        ) AS has_item_level_approvals
+        ) AS has_item_level_approvals,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'employee_code'
+        ) AS has_user_employee_code
     `);
 
     const row = rows?.[0] as any;
@@ -125,6 +131,7 @@ export async function getDbSchemaCapabilities(client: any): Promise<DbSchemaCapa
       hasCompIssuedAmount: Boolean(row?.has_comp_issued_amount),
       hasReimbFundIssued: Boolean(row?.has_reimb_fund_issued),
       hasItemLevelApprovals: Boolean(row?.has_item_level_approvals),
+      hasUserEmployeeCode: Boolean(row?.has_user_employee_code),
     };
 
     const allReady =

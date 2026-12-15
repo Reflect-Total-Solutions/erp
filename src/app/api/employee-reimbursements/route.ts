@@ -17,6 +17,7 @@ import {
   dispatchEmployeeReimbursementNotificationsTx,
   generateNextEmployeeReimbursementPaymentNumberTx,
   getFinanceReimbursementUserIdsTx,
+  hydrateUserEmployeeCodes,
   recalculateIouFinancesTx,
   resolveEmployeeCode,
   serializeEmployeeReimbursement,
@@ -198,11 +199,11 @@ export async function GET(req: NextRequest) {
               select: { id: true, jobCode: true, name: true, clientName: true, status: true },
             },
             jobCostCategory: { select: { id: true, name: true } },
-            employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+            employee: { select: { id: true, name: true, email: true } },
             payments: {
               orderBy: { paymentDate: "desc" },
               include: {
-                employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                employee: { select: { id: true, name: true, email: true } },
                 createdBy: { select: { id: true, name: true } },
                 reversedBy: { select: { id: true, name: true } },
               },
@@ -214,7 +215,7 @@ export async function GET(req: NextRequest) {
           where: baseVisibleWhere,
           select: {
             employeeId: true,
-            employee: { select: { id: true, name: true, employeeCode: true } },
+            employee: { select: { id: true, name: true } },
             reimbursementAmount: true,
             paidAmount: true,
             outstandingBalance: true,
@@ -222,6 +223,8 @@ export async function GET(req: NextRequest) {
           },
         }),
       ]);
+
+      await hydrateUserEmployeeCodes(db, caps, rows, allVisible);
 
       let totalPersonalContribution = new Decimal(0);
       let totalAlreadyPaid = new Decimal(0);
@@ -344,6 +347,8 @@ export async function GET(req: NextRequest) {
       }),
       (db.iouSettlement as any).count({ where }),
     ]);
+
+    await hydrateUserEmployeeCodes(db, caps, rows);
 
     return NextResponse.json({
       success: true,
@@ -742,11 +747,11 @@ export async function POST(req: NextRequest) {
                     iou: { select: { id: true, iouNumber: true } },
                     job: { select: { id: true, jobCode: true, name: true, clientName: true } },
                     jobCostCategory: { select: { id: true, name: true } },
-                    employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                    employee: { select: { id: true, name: true, email: true } },
                     payments: {
                       orderBy: { paymentDate: "desc" },
                       include: {
-                        employee: { select: { id: true, name: true, email: true, employeeCode: true } },
+                        employee: { select: { id: true, name: true, email: true } },
                         createdBy: { select: { id: true, name: true } },
                         reversedBy: { select: { id: true, name: true } },
                       },
@@ -828,6 +833,8 @@ export async function POST(req: NextRequest) {
           remainingPayable: postRemaining,
         },
       });
+
+      await hydrateUserEmployeeCodes(tx, caps, postSettlement);
 
       return { createdPayment, postSettlement, updatedEr };
     });
